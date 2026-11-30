@@ -112,18 +112,32 @@ JPEG-прев'ю генеруються окремо від live-плеєра з
 
 CamWall має вбудовану авторизацію. API налаштувань передає RTSP URL та облікові дані лише авторизованій сесії. Не виставляй порт 8080 безпосередньо в інтернет; для зовнішнього доступу використовуй HTTPS.
 
-## Діагностика
+## Локальне адміністрування CLI
+
+Після встановлення доступна команда `camwall`. Адміністративні команди запускай через `sudo`; CLI працює локально і не потребує окремого вебінтерфейсу.
 
 ```bash
-curl http://127.0.0.1:8080/health
-curl http://127.0.0.1:8080/api/streams
-sudo systemctl status camwall
-sudo journalctl -u camwall -f
-ffprobe -v error -rtsp_transport tcp -select_streams v:0 -show_entries stream=codec_name,width,height -of json 'rtsp://USER:PASS@CAMERA/PATH'
+camwall --help
+camwall version
+sudo camwall health
+sudo camwall status
+sudo camwall config-check
+sudo camwall logs --follow
+sudo camwall debug
+sudo camwall reload
+sudo camwall restart
+sudo camwall reset-password
 ```
 
-Не вставляй RTSP URL із паролем у публічні логи чи звернення до підтримки.
+- `health` показує стан сервісу та камер через endpoint, доступний лише з loopback.
+- `status` показує стан systemd.
+- `config-check` перевіряє JSON-конфігурацію.
+- `logs` переглядає журнал systemd.
+- `debug` збирає локальну діагностику; аргументи FFmpeg навмисно не показуються, щоб не розкривати RTSP-облікові дані.
+- `reload` перевіряє конфігурацію та перезапускає процес CamWall для її перечитування. Це не безперервний hot-reload.
+- `reset-password` інтерактивно встановлює новий пароль адміністратора без старого пароля та пошти. Команда вимагає root, анулює старі вебсесії ротацією секрету сесій і перезапускає службу.
 
+Публічний `/health` повертає лише мінімальний статус доступності. Детальна інформація `/internal/health` доступна тільки з loopback-адреси сервера. Не публікуй цей endpoint через reverse proxy.
 
 ### Локальні залежності фронтенду
 
