@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field, ValidationError
 import app.core.config as config_store
-from app.core.config import FFMPEG, HLS_DIR, WEB_DIR, config_lock, save_config, validate_camera_source
+from app.core.config import (AUTH_PATH, FFMPEG, HLS_DIR, WEB_DIR, ConfigModel, _atomic_write_json, config_lock, save_config, validate_camera_source)
 from app.services.streams import manager
 from app.core.security import LOGIN_ATTEMPTS, PASSWORD_HASHER, auth_record, require_login, require_same_origin
 router=APIRouter()
@@ -142,13 +142,12 @@ async def set_favorite(camera_id: int, payload: FavoritePayload, request: Reques
         if camera_id < 0 or camera_id >= len(config_store.config.cameras):
             raise HTTPException(status_code=404, detail="Camera not found")
         config_store.config.cameras[camera_id].favorite = payload.favorite
-        save_config(config)
+        save_config(config_store.config)
     return {"ok": True, "favorite": payload.favorite}
 
 
 @router.put("/api/config")
 async def put_config(payload: dict[str, Any], request: Request):
-    global config
     require_same_origin(request)
     require_login(request)
     try:
@@ -158,9 +157,9 @@ async def put_config(payload: dict[str, Any], request: Request):
     except (ValidationError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     async with config_lock:
-        previous = config
+        previous = config_store.config
         save_config(candidate)
-        config = candidate
+        config_store.config = candidate
         await manager.apply_config(previous, candidate)
     return {"ok": True, "cameras": len(config_store.config.cameras)}
 
