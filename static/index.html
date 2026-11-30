@@ -182,7 +182,7 @@ function playerFor(cam,video,overlay,status,vwrap,playBtn,volumeWrap,volumeBtn,v
    if(player){try{player.destroy()}catch{}player=null;players.delete(cam.id)}
    video.pause();video.removeAttribute("src");video.load();
    loadHls(result.playlist);
-  }catch(error){showError("Не вдалося запустити сумісний H.264-потік: "+error.message)}
+  }catch(error){started=false;compatibilityTried=false;showError("Не вдалося запустити сумісний H.264-потік: "+error.message)}
  };
  const start=async()=>{clearRetry();
   if(started){video.play().catch(()=>{});return}
