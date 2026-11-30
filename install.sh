@@ -11,7 +11,7 @@ INSTALL_DIR="${CAMWALL_INSTALL_DIR:-/opt/camwall}"
 SERVICE="${CAMWALL_SERVICE:-camwall}"
 APP_USER="camwall"
 
-for file in app.py requirements.txt playlist.example.json settings.example.json static/index.html static/favicon.svg static/vendor/hls.min.js static/vendor/HLSJS-LICENSE.txt systemd/camwall.service update.sh uninstall.sh camwall_cli.py camwall; do
+for file in app/__init__.py app/main.py app/core/config.py app/core/security.py app/services/streams.py app/api/routes.py requirements.txt playlist.example.json settings.example.json static/index.html static/favicon.svg static/vendor/hls.min.js static/vendor/HLSJS-LICENSE.txt systemd/camwall.service update.sh uninstall.sh camwall_cli.py camwall; do
   if [[ ! -f "$APP_DIR/$file" ]]; then
     echo "Помилка: не знайдено $APP_DIR/$file" >&2
     exit 1
@@ -26,7 +26,7 @@ if ! id "$APP_USER" >/dev/null 2>&1; then
   useradd --system --home-dir "$INSTALL_DIR" --shell /usr/sbin/nologin "$APP_USER"
 fi
 
-install -d -o "$APP_USER" -g "$APP_USER" -m 0750 "$INSTALL_DIR" "$INSTALL_DIR/static" "$INSTALL_DIR/static/vendor"
+install -d -o "$APP_USER" -g "$APP_USER" -m 0750 "$INSTALL_DIR" "$INSTALL_DIR/static" "$INSTALL_DIR/static/vendor" "$INSTALL_DIR/app"
 # Stop an existing instance before removing its former on-disk HLS cache.
 systemctl stop "$SERVICE" 2>/dev/null || true
 rm -rf "$INSTALL_DIR/hls"
@@ -39,7 +39,13 @@ if [[ ! -f "$INSTALL_DIR/settings.json" ]]; then
   install -o "$APP_USER" -g "$APP_USER" -m 0600 "$APP_DIR/settings.example.json" "$INSTALL_DIR/settings.json"
 fi
 
-install -o "$APP_USER" -g "$APP_USER" -m 0640 "$APP_DIR/app.py" "$INSTALL_DIR/app.py"
+rm -rf "$INSTALL_DIR/app"
+install -d -o "$APP_USER" -g "$APP_USER" -m 0750 "$INSTALL_DIR/app"
+cp -a "$APP_DIR/app/." "$INSTALL_DIR/app/"
+chown -R "$APP_USER:$APP_USER" "$INSTALL_DIR/app"
+find "$INSTALL_DIR/app" -type d -exec chmod 0750 {} +
+find "$INSTALL_DIR/app" -type f -exec chmod 0640 {} +
+rm -f "$INSTALL_DIR/app.py"
 install -o root -g root -m 0640 "$APP_DIR/camwall_cli.py" "$INSTALL_DIR/camwall_cli.py"
 install -o root -g root -m 0755 "$APP_DIR/camwall" /usr/local/bin/camwall
 install -o "$APP_USER" -g "$APP_USER" -m 0640 "$APP_DIR/requirements.txt" "$INSTALL_DIR/requirements.txt"

@@ -15,6 +15,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from app import __version__
+from app.core.config import validate_config_data
+
 APP_DIR = Path(os.getenv("CAMWALL_INSTALL_DIR", "/opt/camwall"))
 AUTH_PATH = Path(os.getenv("CAMWALL_AUTH_FILE", str(APP_DIR / "auth.json")))
 ENV_PATH = Path("/etc/camwall/camwall.env")
@@ -78,51 +81,21 @@ def command_logs(args) -> int:
 
 
 def command_config_check(_args) -> int:
-    errors = []
     try:
         raw = json.loads((APP_DIR / "playlist.json").read_text(encoding="utf-8"))
-        cameras = raw.get("cameras", []) if isinstance(raw, dict) else raw
-        if not isinstance(cameras, list):
-            raise ValueError("playlist.json має містити список камер або об'єкт cameras")
-        for index, camera in enumerate(cameras, 1):
-            if not isinstance(camera, dict):
-                errors.append(f"Камера #{index}: очікується JSON object")
-                continue
-            url = camera.get("url", "")
-            if not isinstance(url, str) or not re.match(r"^(rtsp|rtsps|http|https|udp|srt)://", url, re.I):
-                errors.append(f"Камера #{index}: непідтримуваний URL джерела")
-            if camera.get("video_mode", "copy") not in {"copy", "h264"}:
-                errors.append(f"Камера #{index}: video_mode має бути copy або h264")
-            if camera.get("encoder_preset", "veryfast") not in {"ultrafast", "superfast", "veryfast", "faster", "fast", "medium"}:
-                errors.append(f"Камера #{index}: некоректний encoder_preset")
-            if not 18 <= int(camera.get("encoder_crf", 23)) <= 30:
-                errors.append(f"Камера #{index}: encoder_crf має бути в межах 18–30")
         settings_path = APP_DIR / "settings.json"
-        if settings_path.exists():
-            settings = json.loads(settings_path.read_text(encoding="utf-8"))
-            if not isinstance(settings, dict):
-                errors.append("settings.json має містити JSON object")
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
-        errors.append(str(exc))
-    if errors:
+        settings = json.loads(settings_path.read_text(encoding="utf-8")) if settings_path.exists() else None
+        validate_config_data(raw, settings)
+    except Exception as exc:
         print("Configuration: INVALID")
-        for error in errors:
-            print(f"  - {error}")
+        print(f"  - {exc}")
         return 1
     print("Configuration: OK")
     return 0
 
 
 def command_version(_args) -> int:
-    version = "unknown"
-    try:
-        source = (APP_DIR / "app.py").read_text(encoding="utf-8")
-        match = re.search(r'FastAPI\(title="CamWall", version="([^"]+)"', source)
-        if match:
-            version = match.group(1)
-    except OSError:
-        pass
-    print(f"CamWall {version}")
+    print(f"CamWall {__version__}")
     return 0
 
 

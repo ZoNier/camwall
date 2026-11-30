@@ -9,3 +9,10 @@ playlist.local.json
 settings.json
 
 playlist.json
+
+.pytest_cache/
+.coverage
+htmlcov/
+*.egg-info/
+build/
+dist/

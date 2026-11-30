@@ -1,143 +1,11 @@
+"""FFmpeg camera ingest, previews and stream lifecycle."""
 from __future__ import annotations
-
-import asyncio
-import json
-import ipaddress
-import logging
-import os
-import re
-import shutil
-import signal
-import time
+import asyncio, logging, re, shutil, signal, time
 from collections import deque
-from contextlib import asynccontextmanager, suppress
-from pathlib import Path
+from contextlib import suppress
 from typing import Any
-
-from fastapi import FastAPI, HTTPException, Request
-from starlette.middleware.sessions import SessionMiddleware
-from pwdlib import PasswordHash
-from fastapi.responses import FileResponse, Response
-from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, ValidationError
-
-BASE_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = Path(os.getenv("CAMWALL_CONFIG", str(BASE_DIR / "playlist.json")))
-SETTINGS_PATH = Path(os.getenv("CAMWALL_SETTINGS", str(BASE_DIR / "settings.json")))
-WEB_DIR = BASE_DIR / "static"
-FFMPEG = os.getenv("CAMWALL_FFMPEG", "ffmpeg")
-FFPROBE = os.getenv("CAMWALL_FFPROBE", "ffprobe")
-AUTH_PATH = Path(os.getenv("CAMWALL_AUTH_FILE", str(BASE_DIR / "auth.json")))
-HLS_DIR = Path(os.getenv("CAMWALL_HLS_DIR", str(BASE_DIR / "hls")))
-SESSION_SECRET = os.getenv("CAMWALL_SESSION_SECRET", "")
-PASSWORD_HASHER = PasswordHash.recommended()
-LOGIN_ATTEMPTS: dict[str, tuple[int, float]] = {}
-logging.basicConfig(level=os.getenv("CAMWALL_LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-log = logging.getLogger("camwall")
-
-
-class Camera(BaseModel):
-    name: str = Field(min_length=1, max_length=100)
-    url: str = Field(min_length=8, max_length=2048)
-    source_type: str = "auto"
-    video_mode: str = "copy"
-    encoder_preset: str = "veryfast"
-    encoder_crf: int = Field(default=23, ge=18, le=30)
-    favorite: bool = False
-    country_name: str | None = None
-    enabled: bool = True
-    autoplay: bool = False
-    audio: bool = False
-
-
-class Settings(BaseModel):
-    grid_columns: int = Field(default=4, ge=1, le=6)
-    theme: str = "dark"
-    low_latency: bool = True
-    reconnect_seconds: int = Field(default=3, ge=1, le=30)
-
-
-class ConfigModel(BaseModel):
-    settings: Settings = Settings()
-    cameras: list[Camera] = Field(default_factory=list)
-
-
-def _atomic_write_json(path: Path, data: Any, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.chmod(tmp, mode)
-    tmp.replace(path)
-
-
-def load_config() -> ConfigModel:
-    try:
-        raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        legacy_settings: dict[str, Any] = {}
-        if isinstance(raw, list):
-            cameras_raw = raw
-        elif isinstance(raw, dict):
-            cameras_raw = raw.get("cameras", [])
-            legacy_settings = raw.get("settings", {}) or {}
-        else:
-            raise ValueError("playlist.json must contain a camera list or an object with cameras")
-        if SETTINGS_PATH.exists():
-            settings_raw = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
-        else:
-            settings_raw = legacy_settings
-        legacy_autoplay = bool(settings_raw.get("autoplay", False))
-        legacy_audio = bool(settings_raw.get("stream_audio", False))
-        migrated_cameras = []
-        for item in cameras_raw:
-            item = dict(item)
-            item.setdefault("autoplay", legacy_autoplay)
-            item.setdefault("audio", legacy_audio)
-            migrated_cameras.append(item)
-        settings = Settings.model_validate(settings_raw)
-        cameras = [Camera.model_validate(item) for item in migrated_cameras]
-        for index, camera in enumerate(cameras, 1):
-            validate_camera_source(camera, index)
-        _atomic_write_json(CONFIG_PATH, {"cameras": [c.model_dump() for c in cameras]}, 0o600)
-        _atomic_write_json(SETTINGS_PATH, settings.model_dump(), 0o600)
-        return ConfigModel(settings=settings, cameras=cameras)
-    except (OSError, json.JSONDecodeError, ValidationError, ValueError) as exc:
-        raise RuntimeError(f"Cannot load CamWall configuration: {exc}") from exc
-
-
-ALLOWED_SCHEMES = {"rtsp", "rtsps", "http", "https", "udp", "srt"}
-SOURCE_TYPES = {"auto", "rtsp", "http", "hls", "udp", "srt"}
-ENCODER_PRESETS = {"ultrafast", "superfast", "veryfast", "faster", "fast", "medium"}
-
-def validate_camera_source(camera: Camera, index: int = 1) -> None:
-    from urllib.parse import urlsplit
-    parsed = urlsplit(camera.url)
-    scheme = parsed.scheme.lower()
-    if scheme not in ALLOWED_SCHEMES:
-        raise ValueError(f"Camera #{index}: unsupported input protocol")
-    if camera.source_type not in SOURCE_TYPES or camera.video_mode not in {"copy", "h264"}:
-        raise ValueError(f"Camera #{index}: invalid source or video mode")
-    if camera.encoder_preset not in ENCODER_PRESETS:
-        raise ValueError(f"Camera #{index}: unsupported encoder preset")
-    compatible = (camera.source_type == "auto" or camera.source_type == scheme
-                  or camera.source_type == "hls" and scheme in {"http", "https"}
-                  or camera.source_type == "http" and scheme == "https"
-                  or camera.source_type == "rtsp" and scheme == "rtsps")
-    if not compatible:
-        raise ValueError(f"Camera #{index}: source type does not match URL protocol")
-    if scheme in {"rtsp", "rtsps", "http", "https", "srt"} and not parsed.hostname:
-        raise ValueError(f"Camera #{index}: URL must include a host")
-    if scheme == "udp" and not parsed.netloc:
-        raise ValueError(f"Camera #{index}: UDP URL must include a destination or listen address")
-
-def save_config(config: ConfigModel) -> None:
-    _atomic_write_json(SETTINGS_PATH, config.settings.model_dump(), 0o600)
-    _atomic_write_json(CONFIG_PATH, {"cameras": [camera.model_dump() for camera in config.cameras]}, 0o600)
-
-
-config = ConfigModel()
-config_lock = asyncio.Lock()
-
-
+import app.core.config as config_store
+from app.core.config import FFMPEG, FFPROBE, HLS_DIR, log
 class CameraStream:
     """One persistent RTSP-to-HLS FFmpeg process per enabled camera; no transcoding."""
     def __init__(self, camera_id: int):
@@ -259,7 +127,7 @@ class CameraStream:
 
     async def run(self) -> None:
         while True:
-            camera = config.cameras[self.camera_id] if self.camera_id < len(config.cameras) else None
+            camera = config_store.config.cameras[self.camera_id] if self.camera_id < len(config_store.config.cameras) else None
             if camera is None or not camera.enabled:
                 self.state = "disabled"
                 return
@@ -276,7 +144,7 @@ class CameraStream:
             self.hls_dir.mkdir(parents=True, exist_ok=True)
             # ffprobe is diagnostic only. Never block or gate the RTSP-to-HLS pipeline.
             self.probe_attempted = False
-            segment_seconds = "1" if config.settings.low_latency else "2"
+            segment_seconds = "1" if config_store.config.settings.low_latency else "2"
             source_scheme = camera.url.split(":", 1)[0].lower()
             args = [FFMPEG, "-hide_banner", "-loglevel", "warning", "-nostdin", "-fflags", "+discardcorrupt"]
             if source_scheme in {"rtsp", "rtsps"}:
@@ -398,7 +266,7 @@ class CameraStream:
                         self.last_error += f": {details}"
                         log.warning("HLS stalled camera=%d stderr=%s", self.camera_id, details)
             self.state = "reconnecting"
-            await asyncio.sleep(config.settings.reconnect_seconds)
+            await asyncio.sleep(config_store.config.settings.reconnect_seconds)
 
     def status(self) -> dict[str, Any]:
         idle_seconds = (round(time.monotonic() - self.last_data_at, 1)
@@ -421,7 +289,7 @@ class StreamManager:
 
     async def start(self) -> None:
         HLS_DIR.mkdir(parents=True, exist_ok=True)
-        for camera_id, camera in enumerate(config.cameras):
+        for camera_id, camera in enumerate(config_store.config.cameras):
             if camera.enabled:
                 await self._start_camera(camera_id)
                 # Avoid a burst of simultaneous RTSP handshakes on camera startup.
@@ -469,251 +337,7 @@ class StreamManager:
     def statuses(self) -> list[dict[str, Any]]:
         return [self.streams[i].status() if i in self.streams else
                 {"id": i, "state": "disabled", "codec": None, "viewers": 0, "error": None}
-                for i in range(len(config.cameras))]
+                for i in range(len(config_store.config.cameras))]
 
 
 manager = StreamManager()
-
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    global config
-    config = load_config()
-    await manager.start()
-    yield
-    await manager.stop()
-
-
-app = FastAPI(title="CamWall", version="2.4.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-if not SESSION_SECRET:
-    raise RuntimeError("CAMWALL_SESSION_SECRET is not configured")
-app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET, session_cookie="camwall_session",
-                   max_age=30 * 24 * 60 * 60, same_site="strict",
-                   https_only=os.getenv("CAMWALL_COOKIE_SECURE", "0") == "1")
-app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
-
-@app.middleware("http")
-async def response_cache_policy(request: Request, call_next):
-    response = await call_next(request)
-    path = request.url.path
-    if path.startswith("/api/preview/") and response.status_code >= 400:
-        response.headers["Cache-Control"] = "no-store"
-    elif (path.startswith("/api/") and not path.startswith("/api/preview/")) or path == "/health" or path == "/":
-        response.headers["Cache-Control"] = "no-store"
-    elif path.startswith("/static/vendor/"):
-        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
-    elif path.startswith("/static/"):
-        response.headers["Cache-Control"] = "public, max-age=3600, must-revalidate"
-    response.headers.setdefault("X-Content-Type-Options", "nosniff")
-    response.headers.setdefault("Referrer-Policy", "same-origin")
-    return response
-
-
-def auth_record() -> dict[str, str]:
-    try:
-        data = json.loads(AUTH_PATH.read_text(encoding="utf-8"))
-        if not isinstance(data.get("username"), str) or not isinstance(data.get("password_hash"), str):
-            raise ValueError("invalid auth file")
-        return data
-    except Exception as exc:
-        log.exception("Cannot read auth configuration")
-        raise HTTPException(status_code=503, detail="Authentication is not configured") from exc
-
-
-def require_same_origin(request: Request) -> None:
-    from urllib.parse import urlsplit
-    origin = request.headers.get("origin", "")
-    parsed = urlsplit(origin)
-    host = request.headers.get("host", "")
-    if not origin or parsed.netloc != host or parsed.scheme not in ("http", "https"):
-        raise HTTPException(status_code=403, detail="Invalid request origin")
-
-
-def require_login(request: Request) -> str:
-    username = request.session.get("username")
-    issued_at = request.session.get("issued_at")
-    remember = bool(request.session.get("remember", False))
-    max_age = 30 * 24 * 60 * 60 if remember else 12 * 60 * 60
-    if not username or not isinstance(issued_at, (int, float)) or time.time() - issued_at > max_age:
-        request.session.clear()
-        raise HTTPException(status_code=401, detail="Authentication required")
-    return str(username)
-
-
-class LoginPayload(BaseModel):
-    username: str = Field(min_length=1, max_length=64)
-    password: str = Field(min_length=1, max_length=256)
-    remember: bool = False
-
-
-class FavoritePayload(BaseModel):
-    favorite: bool
-
-
-class PasswordPayload(BaseModel):
-    current_password: str = Field(min_length=1, max_length=256)
-    new_password: str = Field(min_length=8, max_length=256)
-
-
-@app.post("/api/auth/login")
-async def login(payload: LoginPayload, request: Request):
-    require_same_origin(request)
-    now = asyncio.get_running_loop().time()
-    ip = request.client.host if request.client else "unknown"
-    attempts, blocked_until = LOGIN_ATTEMPTS.get(ip, (0, 0.0))
-    if now < blocked_until:
-        raise HTTPException(status_code=429, detail="Too many login attempts. Try again later.")
-    record = auth_record()
-    valid = payload.username == record["username"] and PASSWORD_HASHER.verify(payload.password, record["password_hash"])
-    if not valid:
-        attempts += 1
-        LOGIN_ATTEMPTS[ip] = (attempts, now + 300 if attempts >= 5 else 0.0)
-        raise HTTPException(status_code=401, detail="Невірний логін або пароль")
-    LOGIN_ATTEMPTS.pop(ip, None)
-    request.session.clear()
-    request.session["username"] = record["username"]
-    request.session["issued_at"] = time.time()
-    request.session["remember"] = payload.remember
-    return {"ok": True, "username": record["username"]}
-
-
-@app.get("/api/auth/me")
-async def auth_me(request: Request):
-    try:
-        username = require_login(request)
-        return {"authenticated": True, "username": username}
-    except HTTPException:
-        return {"authenticated": False, "username": None}
-
-
-@app.post("/api/auth/logout")
-async def logout(request: Request):
-    require_same_origin(request)
-    require_login(request)
-    request.session.clear()
-    return {"ok": True}
-
-
-@app.post("/api/auth/password")
-async def change_password(payload: PasswordPayload, request: Request):
-    require_same_origin(request)
-    username = require_login(request)
-    record = auth_record()
-    if username != record["username"] or not PASSWORD_HASHER.verify(payload.current_password, record["password_hash"]):
-        raise HTTPException(status_code=403, detail="Поточний пароль неправильний")
-    record["password_hash"] = PASSWORD_HASHER.hash(payload.new_password)
-    _atomic_write_json(AUTH_PATH, record, 0o600)
-    request.session.clear()
-    return {"ok": True}
-
-
-@app.get("/")
-async def index():
-    return FileResponse(WEB_DIR / "index.html")
-
-
-@app.get("/health")
-async def health():
-    # Public liveness endpoint: intentionally exposes no camera or service details.
-    return {"status": "ok"}
-
-
-@app.get("/internal/health")
-async def internal_health(request: Request):
-    # Detailed diagnostics are available only to local CLI clients.
-    client_host = request.client.host if request.client else ""
-    try:
-        is_loopback = ipaddress.ip_address(client_host).is_loopback
-    except ValueError:
-        is_loopback = False
-    if not is_loopback:
-        raise HTTPException(status_code=404, detail="Not found")
-    ingest = manager.statuses()
-    enabled_ids = [i for i, camera in enumerate(config.cameras) if camera.enabled]
-    healthy = all(i < len(ingest) and ingest[i]["state"] == "live" for i in enabled_ids)
-    return {"status": "ok" if healthy else "degraded", "cameras": len(config.cameras),
-            "ffmpeg": FFMPEG, "ingest": ingest}
-
-
-@app.get("/api/config")
-async def get_config(request: Request):
-    require_login(request)
-    # Includes RTSP credentials for the settings editor. Restrict this app to trusted networks.
-    async with config_lock:
-        return config.model_dump()
-
-
-@app.get("/api/streams")
-async def get_streams(request: Request):
-    require_login(request)
-    return manager.statuses()
-
-
-@app.get("/api/preview/{camera_id}")
-async def get_preview(camera_id: int, request: Request):
-    require_login(request)
-    stream = manager.streams.get(camera_id)
-    if stream is None or stream.preview is None:
-        raise HTTPException(status_code=404, detail="Preview is not ready")
-    headers = {
-        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-        "Pragma": "no-cache",
-        "Expires": "0",
-        "Surrogate-Control": "no-store",
-    }
-    return Response(content=stream.preview, media_type="image/jpeg", headers=headers)
-
-
-@app.patch("/api/cameras/{camera_id}/favorite")
-async def set_favorite(camera_id: int, payload: FavoritePayload, request: Request):
-    require_same_origin(request)
-    require_login(request)
-    async with config_lock:
-        if camera_id < 0 or camera_id >= len(config.cameras):
-            raise HTTPException(status_code=404, detail="Camera not found")
-        config.cameras[camera_id].favorite = payload.favorite
-        save_config(config)
-    return {"ok": True, "favorite": payload.favorite}
-
-
-@app.put("/api/config")
-async def put_config(payload: dict[str, Any], request: Request):
-    global config
-    require_same_origin(request)
-    require_login(request)
-    try:
-        candidate = ConfigModel.model_validate(payload)
-        for index, camera in enumerate(candidate.cameras, 1):
-            validate_camera_source(camera, index)
-    except (ValidationError, ValueError) as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    async with config_lock:
-        previous = config
-        save_config(candidate)
-        config = candidate
-        await manager.apply_config(previous, candidate)
-    return {"ok": True, "cameras": len(config.cameras)}
-
-
-@app.get("/hls/{camera_id}/{filename}")
-async def get_hls_file(camera_id: int, filename: str, request: Request):
-    require_login(request)
-    if filename != "playlist.m3u8" and not re.fullmatch(r"init_\d{8}T\d{6}_\d{9}\.mp4|segment_\d{8}T\d{6}_\d{9}_\d{9}\.m4s", filename):
-        raise HTTPException(status_code=404, detail="HLS resource not found")
-    if camera_id < 0 or camera_id >= len(config.cameras) or not config.cameras[camera_id].enabled:
-        raise HTTPException(status_code=404, detail="Camera not found")
-    path = HLS_DIR / str(camera_id) / filename
-    if not path.is_file():
-        raise HTTPException(status_code=404, detail="HLS resource is not ready")
-    media_type = ("application/vnd.apple.mpegurl" if filename == "playlist.m3u8"
-                  else "video/mp4")
-    no_cache_headers = {
-        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-        "Pragma": "no-cache",
-        "Expires": "0",
-        "Surrogate-Control": "no-store",
-        "X-Content-Type-Options": "nosniff",
-    }
-    return FileResponse(path, media_type=media_type, headers=no_cache_headers)
-
-

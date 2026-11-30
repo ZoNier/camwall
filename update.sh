@@ -52,7 +52,7 @@ git clone --quiet --depth 1 --branch "$BRANCH" "$REPO_URL" "$TMP_DIR/repo"
 SOURCE="$TMP_DIR/repo"
 NEW_COMMIT="$(git -C "$SOURCE" rev-parse HEAD)"
 
-for file in app.py requirements.txt settings.example.json playlist.example.json update.sh uninstall.sh static/index.html static/favicon.svg static/vendor/hls.min.js static/vendor/HLSJS-LICENSE.txt systemd/camwall.service camwall_cli.py camwall; do
+for file in app/__init__.py app/main.py app/core/config.py app/core/security.py app/services/streams.py app/api/routes.py requirements.txt settings.example.json playlist.example.json update.sh uninstall.sh static/index.html static/favicon.svg static/vendor/hls.min.js static/vendor/HLSJS-LICENSE.txt systemd/camwall.service camwall_cli.py camwall; do
   if [[ ! -f "$SOURCE/$file" ]]; then
     echo "Помилка: у репозиторії відсутній файл $file"
     exit 1
@@ -63,7 +63,7 @@ echo "Оновлюю файли застосунку (камери та settings
 # HLS media is now transient under /run; remove the former persistent disk cache.
 systemctl stop "$SERVICE" 2>/dev/null || true
 rm -rf "$INSTALL_DIR/hls"
-install -d -o camwall -g camwall -m 0750 "$INSTALL_DIR" "$INSTALL_DIR/static" "$INSTALL_DIR/static/vendor"
+install -d -o camwall -g camwall -m 0750 "$INSTALL_DIR" "$INSTALL_DIR/static" "$INSTALL_DIR/static/vendor" "$INSTALL_DIR/app"
 
 if [[ ! -f "$INSTALL_DIR/playlist.json" ]]; then
   install -o camwall -g camwall -m 0600 "$SOURCE/playlist.example.json" "$INSTALL_DIR/playlist.json"
@@ -72,7 +72,13 @@ if [[ ! -f "$INSTALL_DIR/settings.json" ]]; then
   install -o camwall -g camwall -m 0600 "$SOURCE/settings.example.json" "$INSTALL_DIR/settings.json"
 fi
 
-install -o camwall -g camwall -m 0640 "$SOURCE/app.py" "$INSTALL_DIR/app.py"
+rm -rf "$INSTALL_DIR/app"
+install -d -o camwall -g camwall -m 0750 "$INSTALL_DIR/app"
+cp -a "$SOURCE/app/." "$INSTALL_DIR/app/"
+chown -R camwall:camwall "$INSTALL_DIR/app"
+find "$INSTALL_DIR/app" -type d -exec chmod 0750 {} +
+find "$INSTALL_DIR/app" -type f -exec chmod 0640 {} +
+rm -f "$INSTALL_DIR/app.py"
 install -o root -g root -m 0640 "$SOURCE/camwall_cli.py" "$INSTALL_DIR/camwall_cli.py"
 install -o root -g root -m 0755 "$SOURCE/camwall" /usr/local/bin/camwall
 install -o camwall -g camwall -m 0640 "$SOURCE/requirements.txt" "$INSTALL_DIR/requirements.txt"
