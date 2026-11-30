@@ -62,6 +62,11 @@ def _atomic_write_json(path: Path, data: Any, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    # Config/auth files are mutable application data and must remain owned by
+    # the unprivileged service account after every atomic replacement.
+    import pwd
+    service_account = pwd.getpwnam("camwall")
+    os.chown(tmp, service_account.pw_uid, service_account.pw_gid)
     os.chmod(tmp, mode)
     tmp.replace(path)
 
