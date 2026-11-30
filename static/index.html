@@ -146,10 +146,47 @@ function playerFor(cam,video,overlay,status,vwrap,playBtn,volumeWrap,volumeBtn,v
  const showError=message=>{status.className="dot";video.classList.remove("playing");vwrap.classList.remove("has-video");overlay.classList.remove("hidden");overlay.textContent=message;toast(message,true)};
  const destroyPlayer=()=>{clearRetry();if(player){try{player.destroy()}catch{}player=null}players.delete(cam.id);started=false;video.pause();video.removeAttribute("src");video.load();video.classList.remove("playing");vwrap.classList.remove("has-video");overlay.classList.remove("hidden");setPlayLabel(false)};
  const retry=message=>{clearRetry();retryCount++;const delay=Math.min(1000*Math.pow(2,Math.min(retryCount,3)),8000);overlay.classList.remove("hidden");overlay.textContent=message||"Повторне підключення…";retryTimer=setTimeout(()=>{retryTimer=null;if(started){destroyPlayer();start()}},delay)};
- const start=()=>{clearRetry();
+ const lowLatencyOptions=()=>({enableWorker:true,lowLatencyMode:!!cfg.settings.low_latency,liveSyncDurationCount:cfg.settings.low_latency?3:4,
+  maxLiveSyncPlaybackRate:1.25,backBufferLength:30,maxBufferLength:cfg.settings.low_latency?8:20,
+  manifestLoadingTimeOut:20000,manifestLoadingMaxRetry:12,manifestLoadingRetryDelay:1000,manifestLoadingMaxRetryTimeout:30000,levelLoadingMaxRetry:8,levelLoadingRetryDelay:1000,fragLoadingMaxRetry:8});
+ let compatibilityTried=false;
+ const loadHls=playlist=>{
+  player=new Hls(lowLatencyOptions());players.set(cam.id,player);
+  let lastLiveCorrection=0;
+  player.on(Hls.Events.LEVEL_UPDATED,()=>{
+   if(video.paused||!started||!Number.isFinite(player.liveSyncPosition))return;
+   const lag=player.liveSyncPosition-video.currentTime,now=Date.now();
+   if(lag>10&&now-lastLiveCorrection>5000){lastLiveCorrection=now;try{video.currentTime=Math.max(0,player.liveSyncPosition-0.5)}catch{}}
+  });
+  player.on(Hls.Events.ERROR,(event,data)=>{
+   if(!data.fatal)return;
+   const code=data.response&&data.response.code;
+   if(code===401){showLogin();return}
+   const codecFailure=data.details==="bufferAddCodecError"||data.details==="manifestIncompatibleCodecsError";
+   if(codecFailure&&!compatibilityTried){startCompatibility();return}
+   if(data.type===Hls.ErrorTypes.NETWORK_ERROR){retry("Потік тимчасово недоступний. Повторне підключення…");return}
+   if(data.type===Hls.ErrorTypes.MEDIA_ERROR){try{player.recoverMediaError();return}catch{}}
+   const http=code?" · HTTP "+code:"";
+   const message=code===404?"HLS-потік ще готується. Повторне підключення…":code>=500?"Помилка сервера HLS (HTTP "+code+"). Повторне підключення…":"Не вдалося відтворити HLS-потік"+http+". Натисни ▶, щоб спробувати ще раз.";
+   if(retryCount<5){retry(message);return}destroyPlayer();showError(message);
+  });
+  player.loadSource(playlist+"?t="+Date.now());player.attachMedia(video);
+  player.on(Hls.Events.MANIFEST_PARSED,()=>video.play().catch(()=>{overlay.classList.remove("hidden");overlay.textContent="Натисни ▶, щоб почати відтворення"}));
+ };
+ const startCompatibility=async()=>{
+  if(compatibilityTried||!started)return;compatibilityTried=true;
+  overlay.classList.remove("hidden");overlay.textContent="Готується сумісний H.264-потік…";
+  try{
+   const result=await api("/api/compatibility/"+cam.id,{method:"POST",body:"{}"});
+   if(!started)return;
+   if(player){try{player.destroy()}catch{}player=null;players.delete(cam.id)}
+   video.pause();video.removeAttribute("src");video.load();
+   loadHls(result.playlist);
+  }catch(error){showError("Не вдалося запустити сумісний H.264-потік: "+error.message)}
+ };
+ const start=async()=>{clearRetry();
   if(started){video.play().catch(()=>{});return}
-  const playlist="/hls/"+cam.id+"/playlist.m3u8";
-  const low=!!cfg.settings.low_latency;
+  const playlist="/hls/"+cam.id+"/playlist.m3u8",low=!!cfg.settings.low_latency;
   started=true;overlay.textContent="Підключення до HLS-потоку…";
   if(video.canPlayType("application/vnd.apple.mpegurl")){
    video.src=playlist+"?t="+Date.now();
@@ -157,41 +194,12 @@ function playerFor(cam,video,overlay,status,vwrap,playBtn,volumeWrap,volumeBtn,v
    return;
   }
   if(!window.Hls||!Hls.isSupported()){started=false;showError("Браузер не підтримує HLS/MSE");return}
-  player=new Hls({enableWorker:true,lowLatencyMode:low,liveSyncDurationCount:low?3:4,
-   maxLiveSyncPlaybackRate:1.25,backBufferLength:30,maxBufferLength:low?8:20,
-   manifestLoadingTimeOut:20000,manifestLoadingMaxRetry:12,manifestLoadingRetryDelay:1000,manifestLoadingMaxRetryTimeout:30000,levelLoadingMaxRetry:8,levelLoadingRetryDelay:1000,fragLoadingMaxRetry:8});
-  players.set(cam.id,player);
-  let lastLiveCorrection=0;
-  player.on(Hls.Events.LEVEL_UPDATED,()=>{
-   if(video.paused||!started||!Number.isFinite(player.liveSyncPosition))return;
-   const lag=player.liveSyncPosition-video.currentTime;
-   const now=Date.now();
-   // Correct only substantial drift; never interfere with a user-paused player.
-   if(lag>10&&now-lastLiveCorrection>5000){
-    lastLiveCorrection=now;
-    try{video.currentTime=Math.max(0,player.liveSyncPosition-0.5)}catch{}
-   }
-  });
-  player.on(Hls.Events.ERROR,(event,data)=>{
-   if(!data.fatal)return;
-   const reason=data.details||data.type||"невідома помилка";
-   const code=data.response&&data.response.code;
-   if(code===401){showLogin();return}
-   if(data.type===Hls.ErrorTypes.NETWORK_ERROR){
-    retry("Потік тимчасово недоступний. Повторне підключення…");
-    return;
-   }
-   if(data.type===Hls.ErrorTypes.MEDIA_ERROR){
-    try{player.recoverMediaError();return}catch{}
-   }
-   const http=code?" · HTTP "+code:"";
-   const message=code===404?"HLS-потік ще готується. Повторне підключення…":code>=500?"Помилка сервера HLS (HTTP "+code+"). Повторне підключення…":"Не вдалося відтворити HLS-потік"+http+". Натисни ▶, щоб спробувати ще раз.";
-   if(retryCount<5){retry(message);return}
-   destroyPlayer();showError(message);
-  });
-  player.loadSource(playlist+"?t="+Date.now());
-  player.attachMedia(video);
-  player.on(Hls.Events.MANIFEST_PARSED,()=>video.play().catch(()=>{overlay.classList.remove("hidden");overlay.textContent="Натисни ▶, щоб почати відтворення"}));
+  let meta=streamInfo.find(item=>item.id===cam.id);
+  if(!meta){try{streamInfo=await api("/api/streams");meta=streamInfo.find(item=>item.id===cam.id)}catch{}}
+  const isHevc=meta&&["hevc","h265"].includes(String(meta.codec||"").toLowerCase());
+  const hevcMse=typeof MediaSource!=="undefined"&&["hvc1.1.6.L93.B0","hev1.1.6.L93.B0","hvc1.2.4.L153.B0","hev1.2.4.L153.B0"].some(codec=>MediaSource.isTypeSupported('video/mp4; codecs="'+codec+'"'));
+  if(isHevc&&!hevcMse){await startCompatibility();return}
+  loadHls(playlist);
  };
  video.addEventListener("playing",()=>{clearRetry();retryCount=0;status.className="dot live";video.classList.add("playing");vwrap.classList.add("has-video");overlay.classList.add("hidden");setPlayLabel(true)});
  video.addEventListener("error",()=>{if(!started)return;const code=video.error&&video.error.code;if(retryCount<5){retry("Потік тимчасово недоступний. Повторне підключення…");return}showError("Не вдалося відтворити відео"+(code?" (код "+code+")":"")+". Натисни ▶, щоб спробувати ще раз.")});
