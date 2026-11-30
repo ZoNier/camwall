@@ -478,6 +478,14 @@ class StreamManager:
         stream = self.streams.get(camera_id)
         if stream is None or stream.state not in {"live", "stalled"}:
             raise HTTPException(status_code=503, detail="Original camera stream is not ready")
+        if stream.codec == "unknown":
+            if stream.probe_task and not stream.probe_task.done():
+                with suppress(asyncio.CancelledError):
+                    await stream.probe_task
+            if stream.codec == "unknown":
+                await stream.probe(config.cameras[camera_id].url)
+        if stream.codec not in {"hevc", "h265"}:
+            raise HTTPException(status_code=409, detail="H.264 fallback is only available for HEVC cameras")
         fallback = self.compatibility.setdefault(camera_id, CompatibilityStream(camera_id))
         await fallback.ensure_started()
         return fallback
@@ -779,9 +787,6 @@ async def start_compatibility(camera_id: int, request: Request):
     require_login(request)
     if camera_id < 0 or camera_id >= len(config.cameras) or not config.cameras[camera_id].enabled:
         raise HTTPException(status_code=404, detail="Camera not found")
-    stream = manager.streams.get(camera_id)
-    if stream is None or stream.codec not in {"hevc", "h265"}:
-        raise HTTPException(status_code=409, detail="H.264 fallback is only available for HEVC cameras")
     fallback = await manager.start_compatibility(camera_id)
     return {"playlist": f"/hls-compat/{camera_id}/playlist.m3u8", "codec": "h264"}
 
