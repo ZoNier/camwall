@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ipaddress
 import logging
 import os
 import re
@@ -431,7 +432,7 @@ async def lifespan(app: FastAPI):
     await manager.stop()
 
 
-app = FastAPI(title="CamWall", version="2.2.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="CamWall", version="2.3.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 if not SESSION_SECRET:
     raise RuntimeError("CAMWALL_SESSION_SECRET is not configured")
 app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET, session_cookie="camwall_session",
@@ -561,6 +562,20 @@ async def index():
 
 @app.get("/health")
 async def health():
+    # Public liveness endpoint: intentionally exposes no camera or service details.
+    return {"status": "ok"}
+
+
+@app.get("/internal/health")
+async def internal_health(request: Request):
+    # Detailed diagnostics are available only to local CLI clients.
+    client_host = request.client.host if request.client else ""
+    try:
+        is_loopback = ipaddress.ip_address(client_host).is_loopback
+    except ValueError:
+        is_loopback = False
+    if not is_loopback:
+        raise HTTPException(status_code=404, detail="Not found")
     ingest = manager.statuses()
     enabled_ids = [i for i, camera in enumerate(config.cameras) if camera.enabled]
     healthy = all(i < len(ingest) and ingest[i]["state"] == "live" for i in enabled_ids)
