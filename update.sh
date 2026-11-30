@@ -52,7 +52,7 @@ git clone --quiet --depth 1 --branch "$BRANCH" "$REPO_URL" "$TMP_DIR/repo"
 SOURCE="$TMP_DIR/repo"
 NEW_COMMIT="$(git -C "$SOURCE" rev-parse HEAD)"
 
-for file in app.py requirements.txt settings.example.json playlist.example.json update.sh uninstall.sh static/index.html static/favicon.svg static/vendor/hls.min.js static/vendor/HLSJS-LICENSE.txt systemd/camwall.service; do
+for file in app.py requirements.txt settings.example.json playlist.example.json update.sh uninstall.sh static/index.html static/favicon.svg static/vendor/hls.min.js static/vendor/HLSJS-LICENSE.txt systemd/camwall.service camwall_cli.py camwall; do
   if [[ ! -f "$SOURCE/$file" ]]; then
     echo "Помилка: у репозиторії відсутній файл $file"
     exit 1
@@ -73,6 +73,8 @@ if [[ ! -f "$INSTALL_DIR/settings.json" ]]; then
 fi
 
 install -o camwall -g camwall -m 0640 "$SOURCE/app.py" "$INSTALL_DIR/app.py"
+install -o root -g root -m 0640 "$SOURCE/camwall_cli.py" "$INSTALL_DIR/camwall_cli.py"
+install -o root -g root -m 0755 "$SOURCE/camwall" /usr/local/bin/camwall
 install -o camwall -g camwall -m 0640 "$SOURCE/requirements.txt" "$INSTALL_DIR/requirements.txt"
 install -o camwall -g camwall -m 0640 "$SOURCE/static/index.html" "$INSTALL_DIR/static/index.html"
 install -o camwall -g camwall -m 0644 "$SOURCE/static/vendor/hls.min.js" "$INSTALL_DIR/static/vendor/hls.min.js"
