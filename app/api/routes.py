@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field, ValidationError
 import app.core.config as config_store
-from app.core.config import FFMPEG, HLS_DIR, config_lock, save_config, validate_camera_source
+from app.core.config import FFMPEG, HLS_DIR, WEB_DIR, config_lock, save_config, validate_camera_source
 from app.services.streams import manager
 from app.core.security import LOGIN_ATTEMPTS, PASSWORD_HASHER, auth_record, require_login, require_same_origin
 router=APIRouter()
