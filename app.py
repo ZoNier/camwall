@@ -362,9 +362,104 @@ class CameraStream:
                 "last_data_seconds_ago": idle_seconds, "error": self.last_error}
 
 
+class CompatibilityStream:
+    """On-demand H.264 compatibility rendition sourced from the existing local HLS ingest."""
+    def __init__(self, camera_id: int):
+        self.camera_id = camera_id
+        self.directory = HLS_DIR.parent / "compat" / str(camera_id)
+        self.process: asyncio.subprocess.Process | None = None
+        self.lock = asyncio.Lock()
+        self.last_access = 0.0
+        self.monitor_task: asyncio.Task | None = None
+        self.token = f"{time.time_ns()}"
+
+    async def ensure_started(self) -> None:
+        async with self.lock:
+            source = HLS_DIR / str(self.camera_id) / "playlist.m3u8"
+            if not source.is_file():
+                raise HTTPException(status_code=503, detail="Original HLS stream is not ready")
+            if self.process is not None and self.process.returncode is None:
+                self.last_access = time.monotonic()
+                return
+            if self.monitor_task and not self.monitor_task.done():
+                self.monitor_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await self.monitor_task
+            shutil.rmtree(self.directory, ignore_errors=True)
+            self.directory.mkdir(parents=True, exist_ok=True)
+            segment_seconds = "1" if config.settings.low_latency else "2"
+            args = [FFMPEG, "-hide_banner", "-loglevel", "warning", "-nostdin",
+                    "-i", str(source), "-map", "0:v:0", "-c:v", "libx264",
+                    "-preset", "ultrafast", "-tune", "zerolatency",
+                    "-pix_fmt", "yuv420p", "-crf", "23",
+                    "-g", "30", "-keyint_min", "30", "-sc_threshold", "0"]
+            camera = config.cameras[self.camera_id]
+            if camera.audio:
+                args += ["-map", "0:a:0?", "-c:a", "aac", "-b:a", "96k"]
+            else:
+                args += ["-an"]
+            args += ["-f", "hls", "-hls_time", segment_seconds, "-hls_list_size", "6",
+                     "-hls_delete_threshold", "2",
+                     "-hls_flags", "delete_segments+omit_endlist+independent_segments+temp_file",
+                     "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4",
+                     "-hls_segment_filename", str(self.directory / "segment_%09d.m4s"),
+                     str(self.directory / "playlist.m3u8")]
+            try:
+                self.process = await asyncio.create_subprocess_exec(
+                    *args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=503, detail="FFmpeg executable is unavailable") from exc
+            self.last_access = time.monotonic()
+            log.info("H.264 compatibility rendition started camera=%d pid=%d",
+                     self.camera_id, self.process.pid)
+            self.monitor_task = asyncio.create_task(self.monitor(), name=f"camwall-compat-{self.camera_id}")
+
+    async def touch(self) -> None:
+        self.last_access = time.monotonic()
+
+    async def monitor(self) -> None:
+        try:
+            while self.process is not None and self.process.returncode is None:
+                await asyncio.sleep(5)
+                if time.monotonic() - self.last_access > 60:
+                    log.info("Stopping idle H.264 compatibility rendition camera=%d", self.camera_id)
+                    await self.stop()
+                    return
+        except asyncio.CancelledError:
+            raise
+
+    async def stop(self) -> None:
+        async with self.lock:
+            proc, self.process = self.process, None
+            if proc is not None and proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    proc.send_signal(signal.SIGTERM)
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=3)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+            shutil.rmtree(self.directory, ignore_errors=True)
+
+
 class StreamManager:
     def __init__(self):
         self.streams: dict[int, CameraStream] = {}
+        self.compatibility: dict[int, CompatibilityStream] = {}
+
+    async def start_compatibility(self, camera_id: int) -> CompatibilityStream:
+        stream = self.streams.get(camera_id)
+        if stream is None or stream.state not in {"live", "stalled"}:
+            raise HTTPException(status_code=503, detail="Original camera stream is not ready")
+        fallback = self.compatibility.setdefault(camera_id, CompatibilityStream(camera_id))
+        await fallback.ensure_started()
+        return fallback
+
+    async def stop_compatibility(self, camera_id: int) -> None:
+        fallback = self.compatibility.pop(camera_id, None)
+        if fallback:
+            await fallback.stop()
 
     async def _start_camera(self, camera_id: int) -> None:
         stream = CameraStream(camera_id)
@@ -393,6 +488,7 @@ class StreamManager:
             new_signature = (new.url, new.enabled, new.audio) if new else None
             if old_signature == new_signature:
                 continue
+            await self.stop_compatibility(camera_id)
             stream = self.streams.pop(camera_id, None)
             if stream:
                 if stream.task:
@@ -411,6 +507,8 @@ class StreamManager:
                 await self._start_camera(camera_id)
 
     async def stop(self) -> None:
+        for camera_id in list(self.compatibility):
+            await self.stop_compatibility(camera_id)
         tasks = [task for s in self.streams.values() for task in (s.task, s.preview_task, s.probe_task) if task]
         for task in tasks:
             task.cancel()
@@ -647,6 +745,38 @@ async def put_config(payload: dict[str, Any], request: Request):
         config = candidate
         await manager.apply_config(previous, candidate)
     return {"ok": True, "cameras": len(config.cameras)}
+
+
+@app.post("/api/compatibility/{camera_id}")
+async def start_compatibility(camera_id: int, request: Request):
+    require_same_origin(request)
+    require_login(request)
+    if camera_id < 0 or camera_id >= len(config.cameras) or not config.cameras[camera_id].enabled:
+        raise HTTPException(status_code=404, detail="Camera not found")
+    stream = manager.streams.get(camera_id)
+    if stream is None or stream.codec not in {"hevc", "h265"}:
+        raise HTTPException(status_code=409, detail="H.264 fallback is only available for HEVC cameras")
+    fallback = await manager.start_compatibility(camera_id)
+    return {"playlist": f"/hls-compat/{camera_id}/playlist.m3u8", "codec": "h264"}
+
+
+@app.get("/hls-compat/{camera_id}/{filename}")
+async def get_compatibility_file(camera_id: int, filename: str, request: Request):
+    require_login(request)
+    if filename not in {"playlist.m3u8", "init.mp4"} and not re.fullmatch(r"segment_\\d{9}\\.m4s", filename):
+        raise HTTPException(status_code=404, detail="Compatibility resource not found")
+    fallback = manager.compatibility.get(camera_id)
+    if fallback is None or not config.cameras[camera_id].enabled:
+        raise HTTPException(status_code=404, detail="Compatibility stream not found")
+    await fallback.touch()
+    path = fallback.directory / filename
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Compatibility resource is not ready")
+    media_type = "application/vnd.apple.mpegurl" if filename == "playlist.m3u8" else "video/mp4"
+    headers = {"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+               "Pragma": "no-cache", "Expires": "0", "Surrogate-Control": "no-store",
+               "X-Content-Type-Options": "nosniff"}
+    return FileResponse(path, media_type=media_type, headers=headers)
 
 
 @app.get("/hls/{camera_id}/{filename}")
