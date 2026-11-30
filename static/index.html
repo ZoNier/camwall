@@ -172,6 +172,8 @@ function playerFor(cam,video,overlay,status,vwrap,playBtn,volumeWrap,volumeBtn,v
   player.on(Hls.Events.MANIFEST_LOADED,(_,d)=>log("MANIFEST_LOADED",{url:d.url,levels:d.levels?.length}));
   player.on(Hls.Events.MANIFEST_PARSED,(_,d)=>{log("MANIFEST_PARSED",{levels:d.levels?.length});video.play().catch(e=>{log("play rejected after manifest",e.name,e.message);overlay.textContent="Натисни ▶, щоб почати відтворення"})});
   player.on(Hls.Events.LEVEL_LOADED,(_,d)=>log("LEVEL_LOADED",{url:d.details?.url,fragments:d.details?.fragments?.length,live:d.details?.live}));
+  player.on(Hls.Events.FRAG_LOADING,(_,d)=>log("FRAG_LOADING",d.frag?.url));
+  player.on(Hls.Events.FRAG_LOADED,(_,d)=>log("FRAG_LOADED",{url:d.frag?.url,bytes:d.payload?.byteLength}));
   player.on(Hls.Events.ERROR,(_,d)=>{
    log("HLS ERROR",{type:d.type,details:d.details,fatal:d.fatal,url:d.url,status:d.response?.code,response:d.response?.text?.slice?.(0,250),reason:d.reason});
    if(!d.fatal)return;
