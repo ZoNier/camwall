@@ -237,7 +237,7 @@ class CameraStream:
                     args = [FFMPEG, "-hide_banner", "-loglevel", "error",
                             "-i", str(preview_input), "-an",
                             # Reverse the short segment so the first emitted frame is its newest decoded frame.
-                            "-vf", "reverse,scale=480:-2", "-frames:v", "1", "-q:v", "7",
+                            "-vf", "scale=480:-2", "-frames:v", "1", "-q:v", "7",
                             "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"]
                     proc = await asyncio.create_subprocess_exec(
                         *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
