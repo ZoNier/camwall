@@ -411,6 +411,27 @@ class CompatibilityStream:
             except FileNotFoundError as exc:
                 raise HTTPException(status_code=503, detail="FFmpeg executable is unavailable") from exc
             self.last_access = time.monotonic()
+            playlist = self.directory / "playlist.m3u8"
+            for _ in range(50):
+                if playlist.is_file() and playlist.stat().st_size > 0:
+                    break
+                if self.process.returncode is not None:
+                    code = self.process.returncode
+                    self.process = None
+                    shutil.rmtree(self.directory, ignore_errors=True)
+                    raise HTTPException(
+                        status_code=503,
+                        detail=f"H.264 fallback failed (FFmpeg exit {code}); check libx264 support",
+                    )
+                await asyncio.sleep(0.1)
+            else:
+                proc, self.process = self.process, None
+                if proc and proc.returncode is None:
+                    proc.terminate()
+                    with suppress(Exception):
+                        await asyncio.wait_for(proc.wait(), timeout=2)
+                shutil.rmtree(self.directory, ignore_errors=True)
+                raise HTTPException(status_code=503, detail="H.264 fallback did not produce an HLS playlist")
             log.info("H.264 compatibility rendition started camera=%d pid=%d",
                      self.camera_id, self.process.pid)
             self.monitor_task = asyncio.create_task(self.monitor(), name=f"camwall-compat-{self.camera_id}")
