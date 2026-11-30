@@ -26,6 +26,49 @@ if ! id "$APP_USER" >/dev/null 2>&1; then
   useradd --system --home-dir "$INSTALL_DIR" --shell /usr/sbin/nologin "$APP_USER"
 fi
 
+install_optional_gstreamer_preview() {
+  local mode="${CAMWALL_INSTALL_GSTREAMER:-auto}"
+  local should_install=0
+
+  case "$mode" in
+    1|yes|true) should_install=1 ;;
+    0|no|false) return 0 ;;
+    auto)
+      if [[ -e /dev/video-dec1 || -e /dev/video-dec2 ]] || {
+        [[ -r /proc/device-tree/compatible ]] && grep -aqi 'rockchip' /proc/device-tree/compatible
+      }; then
+        should_install=1
+      fi
+      ;;
+    *)
+      echo "Попередження: невідоме CAMWALL_INSTALL_GSTREAMER=$mode; пропускаю GStreamer."
+      return 0
+      ;;
+  esac
+
+  if (( should_install )); then
+    if ! command -v gst-inspect-1.0 >/dev/null 2>&1 ||
+       ! gst-inspect-1.0 v4l2slh264dec >/dev/null 2>&1; then
+      if apt-cache show gstreamer1.0-plugins-bad >/dev/null 2>&1; then
+        if ! apt-get install -y --no-install-recommends \
+          gstreamer1.0-tools gstreamer1.0-plugins-base \
+          gstreamer1.0-plugins-good gstreamer1.0-plugins-bad; then
+          echo "Попередження: не вдалося встановити необов'язкові GStreamer-пакети; FFmpeg fallback залишиться доступним."
+        fi
+      else
+        echo "Попередження: GStreamer-пакети недоступні; FFmpeg fallback залишиться доступним."
+      fi
+    fi
+    for device_group in video render; do
+      if getent group "$device_group" >/dev/null 2>&1; then
+        usermod -aG "$device_group" "$APP_USER"
+      fi
+    done
+  fi
+}
+
+install_optional_gstreamer_preview()
+
 install -d -o "$APP_USER" -g "$APP_USER" -m 0750 "$INSTALL_DIR" "$INSTALL_DIR/static" "$INSTALL_DIR/static/vendor"
 # Stop an existing instance before removing its former on-disk HLS cache.
 systemctl stop "$SERVICE" 2>/dev/null || true

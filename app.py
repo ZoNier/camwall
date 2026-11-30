@@ -35,6 +35,131 @@ LOGIN_ATTEMPTS: dict[str, tuple[int, float]] = {}
 logging.basicConfig(level=os.getenv("CAMWALL_LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("camwall")
 
+GST_LAUNCH = os.getenv("CAMWALL_GST_LAUNCH", "gst-launch-1.0")
+GST_INSPECT = os.getenv("CAMWALL_GST_INSPECT", "gst-inspect-1.0")
+PREVIEW_INTERVAL = 12
+PREVIEW_BACKEND = os.getenv("CAMWALL_PREVIEW_BACKEND", "auto").strip().lower()
+if PREVIEW_BACKEND not in {"auto", "gstreamer", "ffmpeg"}:
+    log.warning("Unknown CAMWALL_PREVIEW_BACKEND=%r; using auto", PREVIEW_BACKEND)
+    PREVIEW_BACKEND = "auto"
+_GST_H264_DECODER_AVAILABLE: bool | None = None
+_GST_PREVIEW_RUNTIME_DISABLED = False
+_GST_PREVIEW_CHECK_LOCK = asyncio.Lock()
+
+
+async def _gst_h264_decoder_available() -> bool:
+    """Check for the optional stateless V4L2 H.264 decoder without making it a dependency."""
+    global _GST_H264_DECODER_AVAILABLE
+    if PREVIEW_BACKEND == "ffmpeg" or _GST_PREVIEW_RUNTIME_DISABLED:
+        return False
+    if _GST_H264_DECODER_AVAILABLE is not None:
+        return _GST_H264_DECODER_AVAILABLE
+    async with _GST_PREVIEW_CHECK_LOCK:
+        if _GST_H264_DECODER_AVAILABLE is not None:
+            return _GST_H264_DECODER_AVAILABLE
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                GST_INSPECT, "v4l2slh264dec",
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL)
+            await asyncio.wait_for(proc.wait(), timeout=5)
+            _GST_H264_DECODER_AVAILABLE = proc.returncode == 0
+        except (FileNotFoundError, PermissionError):
+            _GST_H264_DECODER_AVAILABLE = False
+        except asyncio.TimeoutError:
+            if proc and proc.returncode is None:
+                proc.kill()
+                with suppress(Exception):
+                    await proc.wait()
+            _GST_H264_DECODER_AVAILABLE = False
+        if _GST_H264_DECODER_AVAILABLE:
+            log.info("GStreamer v4l2slh264dec detected; hardware H.264 preview is available")
+        else:
+            log.info("GStreamer stateless H.264 decoder unavailable; using FFmpeg previews")
+        return _GST_H264_DECODER_AVAILABLE
+
+
+async def _run_gstreamer_preview(path: Path, source_width: int | None,
+                                source_height: int | None) -> bytes | None:
+    """Decode one H.264 preview frame with the optional V4L2 Request API decoder."""
+    global _GST_PREVIEW_RUNTIME_DISABLED
+    if not await _gst_h264_decoder_available():
+        return None
+
+    width = 480
+    aspect_width = source_width if source_width and source_width > 0 else 16
+    aspect_height = source_height if source_height and source_height > 0 else 9
+    height = max(2, int(round((width * aspect_height / aspect_width) / 2)) * 2)
+    args = [
+        GST_LAUNCH, "-q",
+        "filesrc", f"location={path}",
+        "!", "qtdemux", "name=demux",
+        "demux.video_0", "!", "queue",
+        "!", "h264parse",
+        "!", "v4l2slh264dec",
+        "!", "videoconvert",
+        "!", "videoscale",
+        "!", f"video/x-raw,width={width},height={height}",
+        "!", "identity", "eos-after=1",
+        "!", "jpegenc", "quality=80",
+        "!", "fdsink", "fd=1",
+    ]
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=8)
+        if proc.returncode == 0 and stdout.startswith(bytes((255, 216))):
+            return stdout
+        detail = (stderr or b"").decode("utf-8", "replace").strip()
+        _GST_PREVIEW_RUNTIME_DISABLED = True
+        log.warning("GStreamer hardware preview failed; disabling it and falling back to FFmpeg: %s",
+                    detail[-400:] or f"exit code {proc.returncode}")
+    except asyncio.TimeoutError:
+        if proc and proc.returncode is None:
+            proc.kill()
+            with suppress(Exception):
+                await proc.wait()
+        _GST_PREVIEW_RUNTIME_DISABLED = True
+        log.warning("GStreamer hardware preview timed out; falling back to FFmpeg")
+    except (FileNotFoundError, PermissionError) as exc:
+        _GST_PREVIEW_RUNTIME_DISABLED = True
+        log.warning("GStreamer hardware preview unavailable (%s); falling back to FFmpeg",
+                    type(exc).__name__)
+    except asyncio.CancelledError:
+        if proc and proc.returncode is None:
+            proc.kill()
+            with suppress(Exception):
+                await proc.wait()
+        raise
+    return None
+
+
+def _prepare_preview_input(hls_dir: Path, run_token: str) -> Path | None:
+    """Join the fMP4 init segment and newest complete media segment off the event loop."""
+    try:
+        newest_segment: Path | None = None
+        newest_mtime = -1
+        for candidate in hls_dir.glob(f"segment_{run_token}_*.m4s"):
+            try:
+                stat = candidate.stat()
+            except FileNotFoundError:
+                continue
+            if stat.st_size >= 188 * 10 and stat.st_mtime_ns > newest_mtime:
+                newest_segment = candidate
+                newest_mtime = stat.st_mtime_ns
+        if newest_segment is None:
+            return None
+        init_segment = hls_dir / f"init_{run_token}.mp4"
+        if not init_segment.is_file():
+            return None
+        preview_input = hls_dir / ".preview-input.mp4"
+        preview_input.write_bytes(init_segment.read_bytes() + newest_segment.read_bytes())
+        return preview_input
+    except OSError:
+        return None
+
 
 class Camera(BaseModel):
     name: str = Field(min_length=1, max_length=100)
@@ -214,44 +339,48 @@ class CameraStream:
             self.ffmpeg_stderr.append(message[-1000:])
 
     async def preview_loop(self) -> None:
-        """Create an occasional JPEG preview from the latest already-generated HLS segment."""
-        await asyncio.sleep(5 + (self.camera_id % 7) * 2)
+        """Create a JPEG preview from the latest HLS segment without blocking the event loop."""
+        camera_count = max(1, len(config.cameras))
+        # Spread cameras across the unchanged 12-second preview interval.
+        await asyncio.sleep(1 + PREVIEW_INTERVAL * self.camera_id / camera_count)
         while True:
-            await asyncio.sleep(12)
+            await asyncio.sleep(PREVIEW_INTERVAL)
             try:
                 if not self.run_token:
                     continue
-                segments = sorted(self.hls_dir.glob(f"segment_{self.run_token}_*.m4s"), key=lambda p: p.stat().st_mtime_ns)
-                if not segments:
+                preview_input = await asyncio.to_thread(
+                    _prepare_preview_input, self.hls_dir, self.run_token)
+                if preview_input is None:
                     continue
-                segment = segments[-1]
-                if segment.stat().st_size < 188 * 10:
-                    continue
-                init_segment = self.hls_dir / f"init_{self.run_token}.mp4"
-                if not init_segment.is_file():
-                    continue
-                preview_input = self.hls_dir / ".preview-input.mp4"
-                preview_input.write_bytes(init_segment.read_bytes() + segment.read_bytes())
-                proc = None
                 try:
-                    args = [FFMPEG, "-hide_banner", "-loglevel", "error",
-                            "-i", str(preview_input), "-an",
-                            # Reverse the short segment so the first emitted frame is its newest decoded frame.
-                            "-vf", "scale=480:-2", "-frames:v", "1", "-q:v", "7",
-                            "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"]
-                    proc = await asyncio.create_subprocess_exec(
-                        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-                    stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=8)
-                    if stdout.startswith(bytes((255, 216))):
-                        self.preview = stdout
-                except asyncio.CancelledError:
-                    if proc and proc.returncode is None:
-                        proc.kill()
-                        with suppress(Exception):
-                            await proc.wait()
-                    raise
+                    preview = None
+                    if self.codec == "h264" and PREVIEW_BACKEND != "ffmpeg":
+                        preview = await _run_gstreamer_preview(
+                            preview_input, self.width, self.height)
+                    if preview is None:
+                        args = [FFMPEG, "-hide_banner", "-loglevel", "error",
+                                "-i", str(preview_input), "-an",
+                                "-vf", "scale=480:-2:flags=fast_bilinear",
+                                "-frames:v", "1", "-q:v", "7",
+                                "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"]
+                        proc = None
+                        try:
+                            proc = await asyncio.create_subprocess_exec(
+                                *args, stdout=asyncio.subprocess.PIPE,
+                                stderr=asyncio.subprocess.DEVNULL)
+                            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=8)
+                            if stdout.startswith(bytes((255, 216))):
+                                preview = stdout
+                        except asyncio.CancelledError:
+                            if proc and proc.returncode is None:
+                                proc.kill()
+                                with suppress(Exception):
+                                    await proc.wait()
+                            raise
+                    if preview:
+                        self.preview = preview
                 finally:
-                    preview_input.unlink(missing_ok=True)
+                    await asyncio.to_thread(preview_input.unlink, missing_ok=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
