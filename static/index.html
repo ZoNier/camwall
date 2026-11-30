@@ -162,8 +162,10 @@ function playerFor(cam,video,overlay,status,vwrap,playBtn,volumeWrap,volumeBtn,v
    if(!data.fatal)return;
    const code=data.response&&data.response.code;
    if(code===401){showLogin();return}
+   const cameraInfo=streamInfo.find(item=>item.id===cam.id);
+   const hevcCamera=cameraInfo&&["hevc","h265"].includes(String(cameraInfo.codec||"").toLowerCase());
    const codecFailure=data.details==="bufferAddCodecError"||data.details==="manifestIncompatibleCodecsError";
-   if(codecFailure&&!compatibilityTried){startCompatibility();return}
+   if(hevcCamera&&(codecFailure||data.type===Hls.ErrorTypes.MEDIA_ERROR)&&!compatibilityTried){startCompatibility();return}
    if(data.type===Hls.ErrorTypes.NETWORK_ERROR){retry("Потік тимчасово недоступний. Повторне підключення…");return}
    if(data.type===Hls.ErrorTypes.MEDIA_ERROR){try{player.recoverMediaError();return}catch{}}
    const http=code?" · HTTP "+code:"";
