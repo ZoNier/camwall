@@ -26,49 +26,6 @@ if ! id camwall >/dev/null 2>&1; then
   echo "Помилка: системний користувач camwall не існує. Спочатку встанови CamWall через install.sh."
   exit 1
 fi
-
-install_optional_gstreamer_preview() {
-  local mode="${CAMWALL_INSTALL_GSTREAMER:-auto}"
-  local should_install=0
-
-  case "$mode" in
-    1|yes|true) should_install=1 ;;
-    0|no|false) return 0 ;;
-    auto)
-      if compgen -G '/dev/video-dec*' >/dev/null || {
-        [[ -r /proc/device-tree/compatible ]] && grep -aqi 'rockchip' /proc/device-tree/compatible
-      }; then
-        should_install=1
-      fi
-      ;;
-    *)
-      echo "Попередження: невідоме CAMWALL_INSTALL_GSTREAMER=$mode; пропускаю GStreamer."
-      return 0
-      ;;
-  esac
-
-  if (( should_install )); then
-    if ! command -v gst-inspect-1.0 >/dev/null 2>&1 ||
-       ! gst-inspect-1.0 v4l2slh264dec >/dev/null 2>&1; then
-      if apt-cache show gstreamer1.0-plugins-bad >/dev/null 2>&1; then
-        if ! apt-get install -y --no-install-recommends \
-          gstreamer1.0-tools gstreamer1.0-plugins-base \
-          gstreamer1.0-plugins-good gstreamer1.0-plugins-bad; then
-          echo "Попередження: не вдалося встановити необов'язкові GStreamer-пакети; FFmpeg fallback залишиться доступним."
-        fi
-      else
-        echo "Попередження: GStreamer-пакети недоступні; FFmpeg fallback залишиться доступним."
-      fi
-    fi
-    for device_group in video render; do
-      if getent group "$device_group" >/dev/null 2>&1; then
-        usermod -aG "$device_group" "camwall"
-      fi
-    done
-  fi
-}
-
-install_optional_gstreamer_preview()
 if [[ ! -x "$INSTALL_DIR/venv/bin/pip" ]]; then
   echo "Помилка: не знайдено $INSTALL_DIR/venv/bin/pip. Спочатку встанови CamWall через install.sh."
   exit 1
