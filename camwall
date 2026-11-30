@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+exec /opt/camwall/venv/bin/python /opt/camwall/camwall_cli.py "$@"
