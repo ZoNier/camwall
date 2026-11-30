@@ -371,6 +371,12 @@ class CameraStream:
                             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=8)
                             if stdout.startswith(bytes((255, 216))):
                                 preview = stdout
+                        except asyncio.TimeoutError:
+                            if proc and proc.returncode is None:
+                                proc.kill()
+                                with suppress(Exception):
+                                    await proc.wait()
+                            log.debug("FFmpeg preview timed out camera=%d", self.camera_id)
                         except asyncio.CancelledError:
                             if proc and proc.returncode is None:
                                 proc.kill()
