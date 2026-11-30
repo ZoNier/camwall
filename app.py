@@ -44,6 +44,7 @@ if PREVIEW_BACKEND not in {"auto", "gstreamer", "ffmpeg"}:
     PREVIEW_BACKEND = "auto"
 _GST_H264_DECODER_AVAILABLE: bool | None = None
 _GST_PREVIEW_RUNTIME_DISABLED = False
+_GST_PREVIEW_RUNTIME_CONFIRMED = False
 _GST_PREVIEW_CHECK_LOCK = asyncio.Lock()
 
 
@@ -83,7 +84,7 @@ async def _gst_h264_decoder_available() -> bool:
 async def _run_gstreamer_preview(path: Path, source_width: int | None,
                                 source_height: int | None) -> bytes | None:
     """Decode one H.264 preview frame with the optional V4L2 Request API decoder."""
-    global _GST_PREVIEW_RUNTIME_DISABLED
+    global _GST_PREVIEW_RUNTIME_DISABLED, _GST_PREVIEW_RUNTIME_CONFIRMED
     if not await _gst_h264_decoder_available():
         return None
 
@@ -111,6 +112,9 @@ async def _run_gstreamer_preview(path: Path, source_width: int | None,
             *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=8)
         if proc.returncode == 0 and stdout.startswith(bytes((255, 216))):
+            if not _GST_PREVIEW_RUNTIME_CONFIRMED:
+                _GST_PREVIEW_RUNTIME_CONFIRMED = True
+                log.info("GStreamer hardware H.264 preview pipeline is working")
             return stdout
         detail = (stderr or b"").decode("utf-8", "replace").strip()
         _GST_PREVIEW_RUNTIME_DISABLED = True
