@@ -34,7 +34,7 @@ install_optional_gstreamer_preview() {
     1|yes|true) should_install=1 ;;
     0|no|false) return 0 ;;
     auto)
-      if [[ -e /dev/video-dec1 || -e /dev/video-dec2 ]] || {
+      if compgen -G '/dev/video-dec*' >/dev/null || {
         [[ -r /proc/device-tree/compatible ]] && grep -aqi 'rockchip' /proc/device-tree/compatible
       }; then
         should_install=1
