@@ -11,7 +11,7 @@ INSTALL_DIR="${CAMWALL_INSTALL_DIR:-/opt/camwall}"
 SERVICE="${CAMWALL_SERVICE:-camwall}"
 APP_USER="camwall"
 
-for file in app.py requirements.txt playlist.example.json settings.example.json static/index.html static/favicon.svg static/vendor/hls.min.js static/vendor/HLSJS-LICENSE.txt systemd/camwall.service update.sh uninstall.sh; do
+for file in app.py requirements.txt playlist.example.json settings.example.json static/index.html static/favicon.svg static/vendor/hls.min.js static/vendor/HLSJS-LICENSE.txt systemd/camwall.service update.sh uninstall.sh camwall_cli.py camwall; do
   if [[ ! -f "$APP_DIR/$file" ]]; then
     echo "Помилка: не знайдено $APP_DIR/$file" >&2
     exit 1
@@ -40,6 +40,8 @@ if [[ ! -f "$INSTALL_DIR/settings.json" ]]; then
 fi
 
 install -o "$APP_USER" -g "$APP_USER" -m 0640 "$APP_DIR/app.py" "$INSTALL_DIR/app.py"
+install -o root -g root -m 0640 "$APP_DIR/camwall_cli.py" "$INSTALL_DIR/camwall_cli.py"
+install -o root -g root -m 0755 "$APP_DIR/camwall" /usr/local/bin/camwall
 install -o "$APP_USER" -g "$APP_USER" -m 0640 "$APP_DIR/requirements.txt" "$INSTALL_DIR/requirements.txt"
 install -o "$APP_USER" -g "$APP_USER" -m 0640 "$APP_DIR/static/index.html" "$INSTALL_DIR/static/index.html"
 install -o "$APP_USER" -g "$APP_USER" -m 0644 "$APP_DIR/static/vendor/hls.min.js" "$INSTALL_DIR/static/vendor/hls.min.js"
@@ -97,6 +99,7 @@ echo "CamWall успішно встановлено."
 echo "Камери:          $INSTALL_DIR/playlist.json"
 echo "Налаштування UI: $INSTALL_DIR/settings.json"
 echo "Стан:            sudo systemctl status $SERVICE"
-echo "Логи:            sudo journalctl -u $SERVICE -f"
+echo "Логи:            sudo camwall logs --follow"
+echo "CLI:             camwall --help"
 echo "Web UI:          http://IP_СЕРВЕРА:8080"
 echo "Увага: автентифікація не налаштована; обмеж доступ до порту 8080."
