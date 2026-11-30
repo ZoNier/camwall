@@ -89,8 +89,14 @@ def command_config_check(_args) -> int:
                 errors.append(f"Камера #{index}: очікується JSON object")
                 continue
             url = camera.get("url", "")
-            if not isinstance(url, str) or not url.startswith(("rtsp://", "rtsps://")):
-                errors.append(f"Камера #{index}: некоректна RTSP URL")
+            if not isinstance(url, str) or not re.match(r"^(rtsp|rtsps|http|https|udp|srt)://", url, re.I):
+                errors.append(f"Камера #{index}: непідтримуваний URL джерела")
+            if camera.get("video_mode", "copy") not in {"copy", "h264"}:
+                errors.append(f"Камера #{index}: video_mode має бути copy або h264")
+            if camera.get("encoder_preset", "veryfast") not in {"ultrafast", "superfast", "veryfast", "faster", "fast", "medium"}:
+                errors.append(f"Камера #{index}: некоректний encoder_preset")
+            if not 18 <= int(camera.get("encoder_crf", 23)) <= 30:
+                errors.append(f"Камера #{index}: encoder_crf має бути в межах 18–30")
         settings_path = APP_DIR / "settings.json"
         if settings_path.exists():
             settings = json.loads(settings_path.read_text(encoding="utf-8"))
