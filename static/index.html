@@ -144,7 +144,7 @@ function playerFor(cam,video,overlay,status,vwrap,playBtn,volumeWrap,volumeBtn,v
  const setPlayLabel=playing=>{playBtn.innerHTML=playing?ICONS.pause:ICONS.play;playBtn.title=playing?"Зупинити":"Відтворити";playBtn.setAttribute("aria-label",playBtn.title)};
  const clearRetry=()=>{if(retryTimer){clearTimeout(retryTimer);retryTimer=null}};
  const showError=message=>{status.className="dot";video.classList.remove("playing");vwrap.classList.remove("has-video");overlay.classList.remove("hidden");overlay.textContent=message;toast(message,true)};
- const destroyPlayer=()=>{clearRetry();if(player){try{player.destroy()}catch{}player=null}players.delete(cam.id);started=false;video.pause();video.removeAttribute("src");video.load();video.classList.remove("playing");vwrap.classList.remove("has-video");overlay.classList.remove("hidden");setPlayLabel(false)};
+ const destroyPlayer=()=>{clearRetry();if(player){try{player.destroy()}catch{}player=null}players.delete(cam.id);started=false;compatibilityTried=false;video.pause();video.removeAttribute("src");video.load();video.classList.remove("playing");vwrap.classList.remove("has-video");overlay.classList.remove("hidden");setPlayLabel(false)};
  const retry=message=>{clearRetry();retryCount++;const delay=Math.min(1000*Math.pow(2,Math.min(retryCount,3)),8000);overlay.classList.remove("hidden");overlay.textContent=message||"Повторне підключення…";retryTimer=setTimeout(()=>{retryTimer=null;if(started){destroyPlayer();start()}},delay)};
  const lowLatencyOptions=()=>({enableWorker:true,lowLatencyMode:!!cfg.settings.low_latency,liveSyncDurationCount:cfg.settings.low_latency?3:4,
   maxLiveSyncPlaybackRate:1.25,backBufferLength:30,maxBufferLength:cfg.settings.low_latency?8:20,
