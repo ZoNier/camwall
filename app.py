@@ -157,6 +157,8 @@ class CameraStream:
         self.last_data_at: float | None = None
         self.probe_attempted = False
         self.run_token: str | None = None
+        # Enable only after FFmpeg confirms that copied AAC arrives as ADTS.
+        self.audio_bsf_adtstoasc = False
 
     async def probe(self, url: str) -> None:
         args = [FFPROBE, "-v", "error"]
@@ -287,7 +289,13 @@ class CameraStream:
                 args += ["-c:v", "copy"]
             if camera.audio:
                 args += ["-map", "0:a:0?"]
-                args += ["-c:a", "aac", "-b:a", "128k"] if camera.video_mode == "h264" else ["-c:a", "copy"]
+                if camera.video_mode == "h264":
+                    args += ["-c:a", "aac", "-b:a", "128k"]
+                else:
+                    args += ["-c:a", "copy"]
+                    if self.audio_bsf_adtstoasc:
+                        # ADTS -> AudioSpecificConfig; bitstream conversion only, no re-encoding.
+                        args += ["-bsf:a", "aac_adtstoasc"]
             else:
                 args += ["-an"]
             args += ["-f", "hls", "-hls_time", segment_seconds, "-hls_list_size", "6",
@@ -352,6 +360,13 @@ class CameraStream:
                         await stderr_task
                     details = " | ".join(self.ffmpeg_stderr)
                     self.last_error = f"FFmpeg exited with code {proc.returncode}" + (f": {details}" if details else "")
+                    if (camera.audio and camera.video_mode != "h264"
+                            and "malformed aac bitstream detected" in details.lower()
+                            and not self.audio_bsf_adtstoasc):
+                        self.audio_bsf_adtstoasc = True
+                        log.warning(
+                            "AAC ADTS detected camera=%d; retrying with aac_adtstoasc bitstream filter (audio remains copied)",
+                            self.camera_id)
                     log.warning("FFmpeg exited camera=%d code=%s stderr=%s",
                                 self.camera_id, proc.returncode, details or "(empty)")
             except asyncio.CancelledError:
