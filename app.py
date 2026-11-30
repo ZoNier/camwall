@@ -39,6 +39,10 @@ log = logging.getLogger("camwall")
 class Camera(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     url: str = Field(min_length=8, max_length=2048)
+    source_type: str = "auto"
+    video_mode: str = "copy"
+    encoder_preset: str = "veryfast"
+    encoder_crf: int = Field(default=23, ge=18, le=30)
     favorite: bool = False
     country_name: str | None = None
     enabled: bool = True
@@ -92,14 +96,38 @@ def load_config() -> ConfigModel:
         settings = Settings.model_validate(settings_raw)
         cameras = [Camera.model_validate(item) for item in migrated_cameras]
         for index, camera in enumerate(cameras, 1):
-            if not camera.url.startswith(("rtsp://", "rtsps://")):
-                raise ValueError(f"Camera #{index}: URL must start with rtsp:// or rtsps://")
+            validate_camera_source(camera, index)
         _atomic_write_json(CONFIG_PATH, {"cameras": [c.model_dump() for c in cameras]}, 0o600)
         _atomic_write_json(SETTINGS_PATH, settings.model_dump(), 0o600)
         return ConfigModel(settings=settings, cameras=cameras)
     except (OSError, json.JSONDecodeError, ValidationError, ValueError) as exc:
         raise RuntimeError(f"Cannot load CamWall configuration: {exc}") from exc
 
+
+ALLOWED_SCHEMES = {"rtsp", "rtsps", "http", "https", "udp", "srt"}
+SOURCE_TYPES = {"auto", "rtsp", "http", "hls", "udp", "srt"}
+ENCODER_PRESETS = {"ultrafast", "superfast", "veryfast", "faster", "fast", "medium"}
+
+def validate_camera_source(camera: Camera, index: int = 1) -> None:
+    from urllib.parse import urlsplit
+    parsed = urlsplit(camera.url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ALLOWED_SCHEMES:
+        raise ValueError(f"Camera #{index}: unsupported input protocol")
+    if camera.source_type not in SOURCE_TYPES or camera.video_mode not in {"copy", "h264"}:
+        raise ValueError(f"Camera #{index}: invalid source or video mode")
+    if camera.encoder_preset not in ENCODER_PRESETS:
+        raise ValueError(f"Camera #{index}: unsupported encoder preset")
+    compatible = (camera.source_type == "auto" or camera.source_type == scheme
+                  or camera.source_type == "hls" and scheme in {"http", "https"}
+                  or camera.source_type == "http" and scheme == "https"
+                  or camera.source_type == "rtsp" and scheme == "rtsps")
+    if not compatible:
+        raise ValueError(f"Camera #{index}: source type does not match URL protocol")
+    if scheme in {"rtsp", "rtsps", "http", "https", "srt"} and not parsed.hostname:
+        raise ValueError(f"Camera #{index}: URL must include a host")
+    if scheme == "udp" and not parsed.netloc:
+        raise ValueError(f"Camera #{index}: UDP URL must include a destination or listen address")
 
 def save_config(config: ConfigModel) -> None:
     _atomic_write_json(SETTINGS_PATH, config.settings.model_dump(), 0o600)
@@ -131,8 +159,10 @@ class CameraStream:
         self.run_token: str | None = None
 
     async def probe(self, url: str) -> None:
-        args = [FFPROBE, "-v", "error", "-rtsp_transport", "tcp", "-select_streams", "v:0",
-                "-show_entries", "stream=codec_name,width,height", "-of", "json", url]
+        args = [FFPROBE, "-v", "error"]
+        if url.lower().startswith(("rtsp://", "rtsps://")):
+            args += ["-rtsp_transport", "tcp"]
+        args += ["-select_streams", "v:0", "-show_entries", "stream=codec_name,width,height", "-of", "json", url]
         proc = None
         try:
             proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE,
@@ -245,12 +275,19 @@ class CameraStream:
             # ffprobe is diagnostic only. Never block or gate the RTSP-to-HLS pipeline.
             self.probe_attempted = False
             segment_seconds = "1" if config.settings.low_latency else "2"
-            args = [FFMPEG, "-hide_banner", "-loglevel", "warning", "-nostdin",
-                    "-rtsp_transport", "tcp", "-timeout", "15000000",
-                    "-fflags", "+discardcorrupt",
-                    "-i", camera.url, "-map", "0:v:0", "-c:v", "copy"]
+            source_scheme = camera.url.split(":", 1)[0].lower()
+            args = [FFMPEG, "-hide_banner", "-loglevel", "warning", "-nostdin", "-fflags", "+discardcorrupt"]
+            if source_scheme in {"rtsp", "rtsps"}:
+                args += ["-rtsp_transport", "tcp", "-timeout", "15000000"]
+            args += ["-i", camera.url, "-map", "0:v:0"]
+            if camera.video_mode == "h264":
+                args += ["-c:v", "libx264", "-preset", camera.encoder_preset,
+                         "-crf", str(camera.encoder_crf), "-pix_fmt", "yuv420p", "-profile:v", "main"]
+            else:
+                args += ["-c:v", "copy"]
             if camera.audio:
-                args += ["-map", "0:a:0?", "-c:a", "copy"]
+                args += ["-map", "0:a:0?"]
+                args += ["-c:a", "aac", "-b:a", "128k"] if camera.video_mode == "h264" else ["-c:a", "copy"]
             else:
                 args += ["-an"]
             args += ["-f", "hls", "-hls_time", segment_seconds, "-hls_list_size", "6",
@@ -384,8 +421,8 @@ class StreamManager:
         for camera_id in range(count):
             old = previous.cameras[camera_id] if camera_id < len(previous.cameras) else None
             new = candidate.cameras[camera_id] if camera_id < len(candidate.cameras) else None
-            old_signature = (old.url, old.enabled, old.audio) if old else None
-            new_signature = (new.url, new.enabled, new.audio) if new else None
+            old_signature = (old.url, old.source_type, old.enabled, old.audio, old.video_mode, old.encoder_preset, old.encoder_crf) if old else None
+            new_signature = (new.url, new.source_type, new.enabled, new.audio, new.video_mode, new.encoder_preset, new.encoder_crf) if new else None
             if old_signature == new_signature:
                 continue
             stream = self.streams.pop(camera_id, None)
@@ -632,8 +669,7 @@ async def put_config(payload: dict[str, Any], request: Request):
     try:
         candidate = ConfigModel.model_validate(payload)
         for index, camera in enumerate(candidate.cameras, 1):
-            if not camera.url.startswith(("rtsp://", "rtsps://")):
-                raise ValueError(f"Camera #{index}: URL must start with rtsp:// or rtsps://")
+            validate_camera_source(camera, index)
     except (ValidationError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     async with config_lock:
