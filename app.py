@@ -143,6 +143,7 @@ class CameraStream:
     def __init__(self, camera_id: int):
         self.camera_id = camera_id
         self.task: asyncio.Task | None = None
+        self.preview_task: asyncio.Task | None = None
         self.probe_task: asyncio.Task | None = None
         self.process: asyncio.subprocess.Process | None = None
         self.hls_dir = HLS_DIR / str(camera_id)
@@ -212,28 +213,49 @@ class CameraStream:
             message = re.sub(r"(?i)(rtsps?://)[^/@\s]+@", r"\1[credentials]@", message)
             self.ffmpeg_stderr.append(message[-1000:])
 
-    async def capture_preview(self, reader: asyncio.StreamReader | None) -> None:
-        """Read JPEG frames from FFmpeg's persistent preview output and update the in-memory cache."""
-        if reader is None:
-            return
-        buffer = bytearray()
-        while chunk := await reader.read(65536):
-            buffer.extend(chunk)
-            while True:
-                start = buffer.find(bytes((255, 216)))
-                if start < 0:
-                    if len(buffer) > 1:
-                        del buffer[:-1]
-                    break
-                if start:
-                    del buffer[:start]
-                end = buffer.find(bytes((255, 217)), 2)
-                if end < 0:
-                    if len(buffer) > 8 * 1024 * 1024:
-                        buffer.clear()
-                    break
-                self.preview = bytes(buffer[:end + 2])
-                del buffer[:end + 2]
+    async def preview_loop(self) -> None:
+        """Create an occasional JPEG preview from the latest already-generated HLS segment."""
+        await asyncio.sleep(5 + (self.camera_id % 7) * 2)
+        while True:
+            await asyncio.sleep(12)
+            try:
+                if not self.run_token:
+                    continue
+                segments = sorted(self.hls_dir.glob(f"segment_{self.run_token}_*.m4s"), key=lambda p: p.stat().st_mtime_ns)
+                if not segments:
+                    continue
+                segment = segments[-1]
+                if segment.stat().st_size < 188 * 10:
+                    continue
+                init_segment = self.hls_dir / f"init_{self.run_token}.mp4"
+                if not init_segment.is_file():
+                    continue
+                preview_input = self.hls_dir / ".preview-input.mp4"
+                preview_input.write_bytes(init_segment.read_bytes() + segment.read_bytes())
+                proc = None
+                try:
+                    args = [FFMPEG, "-hide_banner", "-loglevel", "error",
+                            "-i", str(preview_input), "-an",
+                            # Reverse the short segment so the first emitted frame is its newest decoded frame.
+                            "-vf", "scale=480:-2", "-frames:v", "1", "-q:v", "7",
+                            "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"]
+                    proc = await asyncio.create_subprocess_exec(
+                        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+                    stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=8)
+                    if stdout.startswith(bytes((255, 216))):
+                        self.preview = stdout
+                except asyncio.CancelledError:
+                    if proc and proc.returncode is None:
+                        proc.kill()
+                        with suppress(Exception):
+                            await proc.wait()
+                    raise
+                finally:
+                    preview_input.unlink(missing_ok=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.debug("Preview generation skipped camera=%d: %s", self.camera_id, exc)
 
     async def run(self) -> None:
         while True:
@@ -276,25 +298,20 @@ class CameraStream:
                         args += ["-bsf:a", "aac_adtstoasc"]
             else:
                 args += ["-an"]
-            # HLS output: preserve the existing stream-copy/encoding behavior.
             args += ["-f", "hls", "-hls_time", segment_seconds, "-hls_list_size", "6",
                      "-hls_delete_threshold", "2",
                      "-hls_flags", "delete_segments+omit_endlist+independent_segments+temp_file",
                      "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", init_filename,
                      "-hls_segment_filename", str(self.hls_dir / f"segment_{self.run_token}_%09d.m4s"),
                      str(self.hls_dir / "playlist.m3u8")]
-            # Decode the same input for one scaled JPEG every 12 seconds.
-            args += ["-map", "0:v:0", "-an", "-vf", "fps=1/12,scale=480:-2",
-                     "-c:v", "mjpeg", "-q:v", "7", "-f", "image2pipe", "pipe:1"]
             proc = None
             stderr_task = None
-            preview_reader_task = None
             last_segment_mtime = 0
             start_time = time.monotonic()
             try:
                 try:
                     proc = await asyncio.create_subprocess_exec(
-                        *args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                        *args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
                         stderr=asyncio.subprocess.PIPE, start_new_session=True)
                 except FileNotFoundError:
                     self.state = "error"
@@ -304,8 +321,6 @@ class CameraStream:
                 self.process = proc
                 stderr_task = asyncio.create_task(self.capture_stderr(proc.stderr),
                                                   name=f"camwall-stderr-{self.camera_id}")
-                preview_reader_task = asyncio.create_task(
-                    self.capture_preview(proc.stdout), name=f"camwall-preview-reader-{self.camera_id}")
                 log.info("RTSP-to-HLS FFmpeg started camera=%d codec=%s pid=%d segment=%ss",
                          self.camera_id, self.codec, proc.pid, segment_seconds)
                 while proc.returncode is None:
@@ -343,8 +358,6 @@ class CameraStream:
                 if proc.returncode is not None:
                     if stderr_task:
                         await stderr_task
-                    if preview_reader_task:
-                        await preview_reader_task
                     details = " | ".join(self.ffmpeg_stderr)
                     self.last_error = f"FFmpeg exited with code {proc.returncode}" + (f": {details}" if details else "")
                     if (camera.audio and camera.video_mode != "h264"
@@ -379,9 +392,6 @@ class CameraStream:
                 if stderr_task and not stderr_task.done():
                     with suppress(asyncio.CancelledError):
                         await stderr_task
-                if preview_reader_task and not preview_reader_task.done():
-                    with suppress(asyncio.CancelledError):
-                        await preview_reader_task
                 if self.last_error and self.last_error.startswith("No HLS segment produced"):
                     details = " | ".join(self.ffmpeg_stderr)
                     if details:
@@ -407,6 +417,7 @@ class StreamManager:
         stream = CameraStream(camera_id)
         self.streams[camera_id] = stream
         stream.task = asyncio.create_task(stream.run(), name=f"camwall-camera-{camera_id}")
+        stream.preview_task = asyncio.create_task(stream.preview_loop(), name=f"camwall-preview-{camera_id}")
 
     async def start(self) -> None:
         HLS_DIR.mkdir(parents=True, exist_ok=True)
@@ -435,6 +446,10 @@ class StreamManager:
                     stream.task.cancel()
                     with suppress(asyncio.CancelledError):
                         await stream.task
+                if stream.preview_task:
+                    stream.preview_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await stream.preview_task
                 if stream.probe_task:
                     stream.probe_task.cancel()
                     with suppress(asyncio.CancelledError):
@@ -443,7 +458,7 @@ class StreamManager:
                 await self._start_camera(camera_id)
 
     async def stop(self) -> None:
-        tasks = [task for s in self.streams.values() for task in (s.task, s.probe_task) if task]
+        tasks = [task for s in self.streams.values() for task in (s.task, s.preview_task, s.probe_task) if task]
         for task in tasks:
             task.cancel()
         for task in tasks:
