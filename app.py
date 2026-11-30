@@ -792,7 +792,8 @@ async def get_compatibility_file(camera_id: int, filename: str, request: Request
     if filename not in {"playlist.m3u8", "init.mp4"} and not re.fullmatch(r"segment_\d{9}\.m4s", filename):
         raise HTTPException(status_code=404, detail="Compatibility resource not found")
     fallback = manager.compatibility.get(camera_id)
-    if fallback is None or not config.cameras[camera_id].enabled:
+    if (camera_id < 0 or camera_id >= len(config.cameras)
+            or not config.cameras[camera_id].enabled or fallback is None):
         raise HTTPException(status_code=404, detail="Compatibility stream not found")
     await fallback.touch()
     path = fallback.directory / filename
