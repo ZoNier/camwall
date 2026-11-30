@@ -170,6 +170,12 @@ def command_reset_password(_args) -> int:
         tmp = AUTH_PATH.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
         os.chmod(tmp, 0o600)
+        # The web service runs as the unprivileged camwall account.
+        # A root-owned replacement would make auth.json unreadable to Uvicorn.
+        import pwd
+        service_uid = pwd.getpwnam("camwall").pw_uid
+        service_gid = pwd.getpwnam("camwall").pw_gid
+        os.chown(tmp, service_uid, service_gid)
         tmp.replace(AUTH_PATH)
         rotate_session_secret()
     except Exception as exc:
