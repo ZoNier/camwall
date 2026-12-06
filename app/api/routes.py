@@ -134,8 +134,15 @@ async def upload_preview(camera_id: int, request: Request):
         raise HTTPException(status_code=413, detail="Preview image too large")
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "image/jpeg":
         raise HTTPException(status_code=415, detail="Expected image/jpeg")
-    image = await request.body()
-    if len(image) < 4 or len(image) > 512 * 1024 or not image.startswith(bytes((255, 216))) or not image.endswith(bytes((255, 217))):
+    chunks = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > 512 * 1024:
+            raise HTTPException(status_code=413, detail="Preview image too large")
+        chunks.append(chunk)
+    image = b"".join(chunks)
+    if len(image) < 4 or not image.startswith(bytes((255, 216))) or not image.endswith(bytes((255, 217))):
         raise HTTPException(status_code=400, detail="Invalid JPEG preview")
     stream.preview = image
     return {"ok": True, "bytes": len(image)}
