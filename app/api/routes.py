@@ -20,11 +20,6 @@ class FavoritePayload(BaseModel):
     favorite: bool
 
 
-class PreviewActivityPayload(BaseModel):
-    viewer_id: str = Field(min_length=16, max_length=64)
-    active: bool
-
-
 class PasswordPayload(BaseModel):
     current_password: str = Field(min_length=1, max_length=256)
     new_password: str = Field(min_length=8, max_length=256)
@@ -124,12 +119,26 @@ async def get_streams(request: Request):
     return manager.statuses()
 
 
-@router.post("/api/preview/activity")
-async def preview_activity(payload: PreviewActivityPayload, request: Request):
+@router.post("/api/preview/{camera_id}")
+async def upload_preview(camera_id: int, request: Request):
     require_same_origin(request)
     require_login(request)
-    manager.set_viewer(payload.viewer_id, payload.active)
-    return {"ok": True, "active": manager.has_active_viewers()}
+    if camera_id < 0 or camera_id >= len(config_store.config.cameras):
+        raise HTTPException(status_code=404, detail="Camera not found")
+    camera = config_store.config.cameras[camera_id]
+    stream = manager.streams.get(camera_id)
+    if not camera.enabled or stream is None:
+        raise HTTPException(status_code=404, detail="Camera is disabled")
+    content_length = request.headers.get("content-length")
+    if content_length and (not content_length.isdigit() or int(content_length) > 512 * 1024):
+        raise HTTPException(status_code=413, detail="Preview image too large")
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "image/jpeg":
+        raise HTTPException(status_code=415, detail="Expected image/jpeg")
+    image = await request.body()
+    if len(image) < 4 or len(image) > 512 * 1024 or not image.startswith(bytes((255, 216))) or not image.endswith(bytes((255, 217))):
+        raise HTTPException(status_code=400, detail="Invalid JPEG preview")
+    stream.preview = image
+    return {"ok": True, "bytes": len(image)}
 
 
 @router.get("/api/preview/{camera_id}")
