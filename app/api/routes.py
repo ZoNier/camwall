@@ -20,6 +20,11 @@ class FavoritePayload(BaseModel):
     favorite: bool
 
 
+class PreviewActivityPayload(BaseModel):
+    viewer_id: str = Field(min_length=16, max_length=64)
+    active: bool
+
+
 class PasswordPayload(BaseModel):
     current_password: str = Field(min_length=1, max_length=256)
     new_password: str = Field(min_length=8, max_length=256)
@@ -117,6 +122,14 @@ async def get_config(request: Request):
 async def get_streams(request: Request):
     require_login(request)
     return manager.statuses()
+
+
+@router.post("/api/preview/activity")
+async def preview_activity(payload: PreviewActivityPayload, request: Request):
+    require_same_origin(request)
+    require_login(request)
+    manager.set_viewer(payload.viewer_id, payload.active)
+    return {"ok": True, "active": manager.has_active_viewers()}
 
 
 @router.get("/api/preview/{camera_id}")

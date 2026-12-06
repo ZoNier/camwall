@@ -82,10 +82,16 @@ class CameraStream:
             self.ffmpeg_stderr.append(message[-1000:])
 
     async def preview_loop(self) -> None:
-        """Create an occasional JPEG preview from the latest already-generated HLS segment."""
-        await asyncio.sleep(5 + (self.camera_id % 7) * 2)
+        """Generate previews only while at least one authenticated page is active."""
         while True:
+            if not manager.has_active_viewers():
+                self.preview = None
+                await asyncio.sleep(3)
+                continue
             await asyncio.sleep(12)
+            if not manager.has_active_viewers():
+                self.preview = None
+                continue
             try:
                 if not self.run_token:
                     continue
@@ -110,7 +116,7 @@ class CameraStream:
                     proc = await asyncio.create_subprocess_exec(
                         *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
                     stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=8)
-                    if stdout.startswith(bytes((255, 216))):
+                    if manager.has_active_viewers() and stdout.startswith(bytes((255, 216))):
                         self.preview = stdout
                 except asyncio.CancelledError:
                     if proc and proc.returncode is None:
@@ -278,8 +284,25 @@ class CameraStream:
 
 
 class StreamManager:
+    VIEWER_TTL_SECONDS = 35
+
     def __init__(self):
         self.streams: dict[int, CameraStream] = {}
+        self.viewers: dict[str, float] = {}
+
+    def set_viewer(self, viewer_id: str, active: bool) -> None:
+        if active:
+            self.viewers[viewer_id] = time.monotonic()
+        else:
+            self.viewers.pop(viewer_id, None)
+
+    def has_active_viewers(self) -> bool:
+        now = time.monotonic()
+        expired = [key for key, seen in self.viewers.items()
+                   if now - seen > self.VIEWER_TTL_SECONDS]
+        for key in expired:
+            self.viewers.pop(key, None)
+        return bool(self.viewers)
 
     async def _start_camera(self, camera_id: int) -> None:
         stream = CameraStream(camera_id)
