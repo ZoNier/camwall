@@ -227,34 +227,18 @@ $("#loginForm").onsubmit=async e=>{e.preventDefault();const error=$("#loginError
 $("#passwordForm").onsubmit=async e=>{e.preventDefault();const next=$("#newPassword").value;if(next.length<8){toast("Пароль має містити щонайменше 8 символів",true);return}if(next!==$("#confirmPassword").value){toast("Паролі не збігаються",true);return}try{await api("/api/auth/password",{method:"POST",body:JSON.stringify({current_password:$("#currentPassword").value,new_password:next})});passwordDialog.close();showLogin();toast("Пароль змінено. Увійди з новим паролем.")}catch(err){toast("Не вдалося змінити пароль: "+err.message,true)}};$("#logoutBtn").onclick=async()=>{try{await api("/api/auth/logout",{method:"POST"});showLogin()}catch(e){toast(e.message,true)}};
 let previewRefreshBusy=false;
 function refreshPreviews(){if(previewRefreshBusy||document.hidden||$("#appShell").hidden)return;previewRefreshBusy=true;const stamp=Date.now();const previews=[...document.querySelectorAll(".preview[data-camera-id]")];if(!previews.length){previewRefreshBusy=false;return}let pending=0;previews.forEach(img=>{if(img.dataset.loading==="1")return;pending++;img.dataset.loading="1";img.hidden=false;const done=()=>{img.dataset.loading="0";if(--pending===0)previewRefreshBusy=false};img.onload=done;img.onerror=()=>{img.hidden=true;done()};img.src="/api/preview/"+img.dataset.cameraId+"?t="+stamp});if(pending===0)previewRefreshBusy=false}
-let clientPreviewWorkerStarted=false,previewCursor=0;
+let clientPreviewWorkerStarted=false,previewCursor=0,previewWorkerHls=null,previewWorkerCam=null,previewLastCapture=0,previewCaptureBusy=false;
 const previewVideo=document.createElement("video"),previewCanvas=document.createElement("canvas");
 previewVideo.muted=true;previewVideo.playsInline=true;previewVideo.autoplay=true;
 previewVideo.style.cssText="position:fixed;left:-10000px;top:0;width:480px;height:270px;opacity:.01;pointer-events:none";
 document.body.append(previewVideo);
-async function captureClientPreview(cam){
- let hls=null;previewVideo.pause();previewVideo.removeAttribute("src");previewVideo.load();
- const ready=new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(new Error("preview decode timeout")),15000);previewVideo.addEventListener("loadeddata",()=>{clearTimeout(timer);resolve()},{once:true});previewVideo.addEventListener("error",()=>{clearTimeout(timer);reject(new Error("preview video error"))},{once:true})});
- if(previewVideo.canPlayType("application/vnd.apple.mpegurl")){previewVideo.src="/hls/"+cam.id+"/playlist.m3u8?preview="+Date.now();previewVideo.play().catch(()=>{})}
- else if(window.Hls&&Hls.isSupported()){
-  hls=new Hls({enableWorker:true,lowLatencyMode:false,liveSyncDurationCount:2,liveMaxLatencyDurationCount:5,maxBufferLength:5,maxMaxBufferLength:8,backBufferLength:0,capLevelToPlayerSize:true});
-  hls.on(Hls.Events.MEDIA_ATTACHED,()=>hls.loadSource("/hls/"+cam.id+"/playlist.m3u8?preview="+Date.now()));
-  hls.on(Hls.Events.MANIFEST_PARSED,()=>previewVideo.play().catch(()=>{}));hls.attachMedia(previewVideo);
- }else throw new Error("HLS/MSE unsupported");
- try{await ready;if(previewVideo.videoWidth<1||previewVideo.videoHeight<1)throw new Error("no decoded frame");
-  const scale=Math.min(1,480/previewVideo.videoWidth),w=Math.round(previewVideo.videoWidth*scale),h=Math.round(previewVideo.videoHeight*scale);
-  previewCanvas.width=w;previewCanvas.height=h;previewCanvas.getContext("2d",{alpha:false}).drawImage(previewVideo,0,0,w,h);
-  const blob=await new Promise(resolve=>previewCanvas.toBlob(resolve,"image/jpeg",.68));if(!blob)throw new Error("JPEG encode failed");
-  const response=await fetch("/api/preview/"+cam.id,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"image/jpeg"},body:blob});if(!response.ok)throw new Error("preview upload HTTP "+response.status);
- }finally{if(hls)hls.destroy();previewVideo.pause();previewVideo.removeAttribute("src");previewVideo.load()}
-}
-async function previewWorkerLoop(){while(true){
- if(document.hidden||$("#appShell").hidden){await new Promise(r=>setTimeout(r,1500));continue}
- const enabled=cfg.cameras.map((c,id)=>c.enabled?{...c,id}:null).filter(Boolean);
- if(!enabled.length){await new Promise(r=>setTimeout(r,3000));continue}
- const cam=enabled[previewCursor++%enabled.length];try{await captureClientPreview(cam)}catch(e){console.debug("[CamWall preview] CAM "+(cam.id+1),e.message)}
- await new Promise(r=>setTimeout(r,650));
-}}
+function stopPreviewDecode(){if(previewWorkerHls){previewWorkerHls.destroy();previewWorkerHls=null}previewVideo.pause();previewVideo.removeAttribute("src");previewVideo.load();previewWorkerCam=null;previewLastCapture=0}
+function startPreviewDecode(cam){stopPreviewDecode();previewWorkerCam=cam.id;const src="/hls/"+cam.id+"/playlist.m3u8";
+if(previewVideo.canPlayType("application/vnd.apple.mpegurl")){previewVideo.src=src;previewVideo.play().catch(()=>{})}
+else if(window.Hls&&Hls.isSupported()){previewWorkerHls=new Hls({enableWorker:true,lowLatencyMode:false,liveSyncDurationCount:2,liveMaxLatencyDurationCount:5,maxBufferLength:5,maxMaxBufferLength:8,backBufferLength:0,capLevelToPlayerSize:true});previewWorkerHls.on(Hls.Events.MEDIA_ATTACHED,()=>previewWorkerHls.loadSource(src));previewWorkerHls.on(Hls.Events.MANIFEST_PARSED,()=>previewVideo.play().catch(()=>{}));previewWorkerHls.attachMedia(previewVideo)}
+else throw new Error("HLS/MSE unsupported")}
+async function captureClientPreview(cam){if(previewCaptureBusy||previewWorkerCam!==cam.id||previewVideo.readyState<2||!previewVideo.videoWidth)return;previewCaptureBusy=true;try{const scale=Math.min(1,480/previewVideo.videoWidth),w=Math.round(previewVideo.videoWidth*scale),h=Math.round(previewVideo.videoHeight*scale);previewCanvas.width=w;previewCanvas.height=h;previewCanvas.getContext("2d",{alpha:false}).drawImage(previewVideo,0,0,w,h);const blob=await new Promise(resolve=>previewCanvas.toBlob(resolve,"image/jpeg",.68));if(!blob)throw new Error("JPEG encode failed");const response=await fetch("/api/preview/"+cam.id,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"image/jpeg"},body:blob});if(!response.ok)throw new Error("preview upload HTTP "+response.status);previewLastCapture=Date.now()}finally{previewCaptureBusy=false}}
+async function previewWorkerLoop(){while(true){if(document.hidden||$("#appShell").hidden){stopPreviewDecode();await new Promise(r=>setTimeout(r,1500));continue}const enabled=cfg.cameras.map((c,id)=>c.enabled?{...c,id}:null).filter(Boolean);if(!enabled.length){stopPreviewDecode();await new Promise(r=>setTimeout(r,3000));continue}let cam=enabled.find(c=>c.id===previewWorkerCam);if(!cam||Date.now()-previewLastCapture>12000){cam=enabled[previewCursor++%enabled.length];startPreviewDecode(cam)}try{await captureClientPreview(cam)}catch(e){console.debug("[CamWall preview] CAM "+(cam.id+1),e.message)}await new Promise(r=>setTimeout(r,1000))}}
 function startClientPreviewWorker(){if(clientPreviewWorkerStarted)return;clientPreviewWorkerStarted=true;previewWorkerLoop().catch(e=>console.warn("Preview worker stopped",e))}
 document.addEventListener("visibilitychange",()=>{if(!document.hidden){refreshStatuses();refreshPreviews()}});
 window.addEventListener("pagehide",()=>{stopPlayers()});
