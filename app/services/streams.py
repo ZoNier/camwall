@@ -1,4 +1,4 @@
-"""FFmpeg camera ingest, previews and stream lifecycle."""
+"""FFmpeg camera ingest and stream lifecycle."""
 from __future__ import annotations
 import asyncio, json, logging, re, shutil, signal, time
 from collections import deque
@@ -11,11 +11,9 @@ class CameraStream:
     def __init__(self, camera_id: int):
         self.camera_id = camera_id
         self.task: asyncio.Task | None = None
-        self.preview_task: asyncio.Task | None = None
         self.probe_task: asyncio.Task | None = None
         self.process: asyncio.subprocess.Process | None = None
         self.hls_dir = HLS_DIR / str(camera_id)
-        self.preview: bytes | None = None
         self.ffmpeg_stderr: deque[str] = deque(maxlen=20)
         self.state = "starting"
         self.codec = "unknown"
@@ -80,56 +78,6 @@ class CameraStream:
                 continue
             message = re.sub(r"(?i)(rtsps?://)[^/@\s]+@", r"\1[credentials]@", message)
             self.ffmpeg_stderr.append(message[-1000:])
-
-    async def preview_loop(self) -> None:
-        """Generate previews only while at least one authenticated page is active."""
-        while True:
-            if not manager.has_active_viewers():
-                self.preview = None
-                await asyncio.sleep(3)
-                continue
-            await asyncio.sleep(12)
-            if not manager.has_active_viewers():
-                self.preview = None
-                continue
-            try:
-                if not self.run_token:
-                    continue
-                segments = sorted(self.hls_dir.glob(f"segment_{self.run_token}_*.m4s"), key=lambda p: p.stat().st_mtime_ns)
-                if not segments:
-                    continue
-                segment = segments[-1]
-                if segment.stat().st_size < 188 * 10:
-                    continue
-                init_segment = self.hls_dir / f"init_{self.run_token}.mp4"
-                if not init_segment.is_file():
-                    continue
-                preview_input = self.hls_dir / ".preview-input.mp4"
-                preview_input.write_bytes(init_segment.read_bytes() + segment.read_bytes())
-                proc = None
-                try:
-                    args = [FFMPEG, "-hide_banner", "-loglevel", "error",
-                            "-i", str(preview_input), "-an",
-                            # Reverse the short segment so the first emitted frame is its newest decoded frame.
-                            "-vf", "scale=480:-2", "-frames:v", "1", "-q:v", "7",
-                            "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"]
-                    proc = await asyncio.create_subprocess_exec(
-                        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-                    stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=8)
-                    if manager.has_active_viewers() and stdout.startswith(bytes((255, 216))):
-                        self.preview = stdout
-                except asyncio.CancelledError:
-                    if proc and proc.returncode is None:
-                        proc.kill()
-                        with suppress(Exception):
-                            await proc.wait()
-                    raise
-                finally:
-                    preview_input.unlink(missing_ok=True)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                log.debug("Preview generation skipped camera=%d: %s", self.camera_id, exc)
 
     async def run(self) -> None:
         while True:
@@ -284,31 +232,13 @@ class CameraStream:
 
 
 class StreamManager:
-    VIEWER_TTL_SECONDS = 35
-
     def __init__(self):
         self.streams: dict[int, CameraStream] = {}
-        self.viewers: dict[str, float] = {}
-
-    def set_viewer(self, viewer_id: str, active: bool) -> None:
-        if active:
-            self.viewers[viewer_id] = time.monotonic()
-        else:
-            self.viewers.pop(viewer_id, None)
-
-    def has_active_viewers(self) -> bool:
-        now = time.monotonic()
-        expired = [key for key, seen in self.viewers.items()
-                   if now - seen > self.VIEWER_TTL_SECONDS]
-        for key in expired:
-            self.viewers.pop(key, None)
-        return bool(self.viewers)
 
     async def _start_camera(self, camera_id: int) -> None:
         stream = CameraStream(camera_id)
         self.streams[camera_id] = stream
         stream.task = asyncio.create_task(stream.run(), name=f"camwall-camera-{camera_id}")
-        stream.preview_task = asyncio.create_task(stream.preview_loop(), name=f"camwall-preview-{camera_id}")
 
     async def start(self) -> None:
         HLS_DIR.mkdir(parents=True, exist_ok=True)
@@ -337,10 +267,6 @@ class StreamManager:
                     stream.task.cancel()
                     with suppress(asyncio.CancelledError):
                         await stream.task
-                if stream.preview_task:
-                    stream.preview_task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await stream.preview_task
                 if stream.probe_task:
                     stream.probe_task.cancel()
                     with suppress(asyncio.CancelledError):
@@ -349,7 +275,7 @@ class StreamManager:
                 await self._start_camera(camera_id)
 
     async def stop(self) -> None:
-        tasks = [task for s in self.streams.values() for task in (s.task, s.preview_task, s.probe_task) if task]
+        tasks = [task for s in self.streams.values() for task in (s.task, s.probe_task) if task]
         for task in tasks:
             task.cancel()
         for task in tasks:

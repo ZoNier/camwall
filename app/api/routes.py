@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio, ipaddress, json, re, time
 from typing import Any
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, ValidationError
 import app.core.config as config_store
 from app.core.config import (AUTH_PATH, FFMPEG, HLS_DIR, WEB_DIR, ConfigModel, _atomic_write_json, config_lock, save_config, validate_camera_source)
@@ -18,11 +18,6 @@ class LoginPayload(BaseModel):
 
 class FavoritePayload(BaseModel):
     favorite: bool
-
-
-class PreviewActivityPayload(BaseModel):
-    viewer_id: str = Field(min_length=16, max_length=64)
-    active: bool
 
 
 class PasswordPayload(BaseModel):
@@ -122,29 +117,6 @@ async def get_config(request: Request):
 async def get_streams(request: Request):
     require_login(request)
     return manager.statuses()
-
-
-@router.post("/api/preview/activity")
-async def preview_activity(payload: PreviewActivityPayload, request: Request):
-    require_same_origin(request)
-    require_login(request)
-    manager.set_viewer(payload.viewer_id, payload.active)
-    return {"ok": True, "active": manager.has_active_viewers()}
-
-
-@router.get("/api/preview/{camera_id}")
-async def get_preview(camera_id: int, request: Request):
-    require_login(request)
-    stream = manager.streams.get(camera_id)
-    if stream is None or stream.preview is None:
-        raise HTTPException(status_code=404, detail="Preview is not ready")
-    headers = {
-        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-        "Pragma": "no-cache",
-        "Expires": "0",
-        "Surrogate-Control": "no-store",
-    }
-    return Response(content=stream.preview, media_type="image/jpeg", headers=headers)
 
 
 @router.patch("/api/cameras/{camera_id}/favorite")
